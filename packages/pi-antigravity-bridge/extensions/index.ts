@@ -1244,26 +1244,30 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			mcpHandle = r.handle;
 			if (engine === "acp") {
 				workerMcpRoute?.remove();
-				workerMcpRoute = realmSession.addExtraRoute({
-					listTools: () =>
-						activeWorkerTools.map((t) => ({
-							name: t.name,
-							description: t.description ?? "",
-							inputSchema: serializeToolSchema(t.parameters),
-						})),
-					onToolCall: (callId, name, args, signal) => {
-						if (!activeWorkerTools.some((t) => t.name === name)) {
-							return Promise.resolve({
-								content: [{ type: "text", text: `Tool ${name} is not declared for this worker call` }],
-								isError: true,
-							});
-						}
-						return workerRoundTrips.onToolCall(callId, name, args, signal).then((res) => {
-							if (!("escalated" in res)) return res;
-							return formatEscalatedAck(res);
-						});
-					},
-				});
+				// Guard for hot /reload from an older bridge version whose globalThis Realm predates addExtraRoute.
+				workerMcpRoute =
+					typeof realmSession.addExtraRoute === "function"
+						? realmSession.addExtraRoute({
+								listTools: () =>
+									activeWorkerTools.map((t) => ({
+										name: t.name,
+										description: t.description ?? "",
+										inputSchema: serializeToolSchema(t.parameters),
+									})),
+								onToolCall: (callId, name, args, signal) => {
+									if (!activeWorkerTools.some((t) => t.name === name)) {
+										return Promise.resolve({
+											content: [{ type: "text", text: `Tool ${name} is not declared for this worker call` }],
+											isError: true,
+										});
+									}
+									return workerRoundTrips.onToolCall(callId, name, args, signal).then((res) => {
+										if (!("escalated" in res)) return res;
+										return formatEscalatedAck(res);
+									});
+								},
+							})
+						: null;
 			}
 			// Entries a crashed delegation left suppressed are healed here,
 			// but only when no live delegation is in
