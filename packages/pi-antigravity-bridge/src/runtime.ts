@@ -80,8 +80,17 @@ export interface BridgeAttachResult {
 	first: boolean;
 }
 
+export interface ExtraRouteHandle {
+	port: number;
+	token: string;
+	remove: () => void;
+}
+
 export interface RealmSession {
 	attachBridge(deps: McpBridgeDeps, log: (event: string, data?: unknown) => void): Promise<BridgeAttachResult>;
+	/** Mount an isolated MCP route on the realm listener (for example, a
+	 *  caller-scoped worker lane). Automatically removed when the session leaves. */
+	addExtraRoute(deps: McpBridgeDeps): ExtraRouteHandle | null;
 	leave(): Promise<void>;
 }
 
@@ -96,6 +105,7 @@ interface Member {
 	bridge?: McpBridgeDeps;
 	log?: (event: string, data?: unknown) => void;
 	route?: { token: string; remove(): void };
+	extraRoutes: Set<{ token: string; remove(): void }>;
 }
 
 const NO_TURN = "no active antigravity turn; the pi tool bridge only works while an antigravity model is streaming";
@@ -122,15 +132,30 @@ class Realm implements BridgeRealm {
 	};
 
 	join(port: SessionPort): RealmSession {
-		const member: Member = { port };
+		const member: Member = { port, extraRoutes: new Set() };
 		this.#members.add(member);
 		let left = false;
 		return {
 			attachBridge: (deps, log) => this.#attach(member, deps, log),
+			addExtraRoute: (deps) => {
+				if (left || !this.#server) return null;
+				const route = this.#server.addRoute(deps);
+				member.extraRoutes.add(route);
+				return {
+					port: this.#server.port,
+					token: route.token,
+					remove: () => {
+						member.extraRoutes.delete(route);
+						route.remove();
+					},
+				};
+			},
 			leave: async () => {
 				if (left) return;
 				left = true;
 				member.route?.remove();
+				for (const route of member.extraRoutes) route.remove();
+				member.extraRoutes.clear();
 				this.#members.delete(member);
 				if (this.#members.size === 0) await this.#teardown();
 			},

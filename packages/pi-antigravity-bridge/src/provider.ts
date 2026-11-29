@@ -72,6 +72,19 @@ export function isObservationalMemoryContext(context: TranscriptContext): boolea
 	return currentTools.some((t) => OM_WORKER_TOOL_NAMES.has(t.name));
 }
 
+/** Detect if a turn declares caller-scoped tools not registered on the Pi
+ *  session. When `hasRegisteredTool` is omitted (unit tests), falls back to
+ *  the known observational-memory worker tool names. */
+export function hasCallerScopedTools(
+	context: TranscriptContext,
+	hasRegisteredTool?: (name: string) => boolean,
+): boolean {
+	const currentTools = getCurrentTools(context.messages);
+	if (currentTools.length === 0) return false;
+	if (hasRegisteredTool) return currentTools.some((t) => !hasRegisteredTool(t.name));
+	return currentTools.some((t) => OM_WORKER_TOOL_NAMES.has(t.name));
+}
+
 /** Track whether we have warned about observational-memory tool mismatch in this process. */
 let warnedObservationalMemoryMismatch = false;
 
@@ -272,11 +285,17 @@ export const CODEMODE_NOTE =
 export const ACP_TOOL_NOTE =
 	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. For anything that may run longer than a minute use the Pi Bridge bash tool, never native run_command or execute: a silent native command running longer than five minutes is killed and its result is lost. Bridge bash calls are safe over long waits: the bridge answers STILL RUNNING with a callId and polling delivers the result even after many minutes. Keep native commands for short tasks only.]";
 
+/** Note used for isolated caller-scoped worker turns (e.g. observational
+ *  memory): directs the model strictly to the caller's MCP tools and forbids
+ *  agy's native workspace tools. */
+export const CALLER_SCOPED_TOOL_NOTE =
+	"[Tool note: this is an isolated background worker call. Only call the caller-scoped MCP tools listed in your tool list. Do not invoke any native file, shell, web, or subagent tools.]";
+
 export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
-	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean },
+	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; callerScopedOnly?: boolean },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
@@ -293,7 +312,8 @@ export function buildFullPrompt(
 
 /** Shared note composition for the system prompt block and the stream-json
  *  staged agent file (which concatenates the notes without buildFullPrompt). */
-function toolNotes(options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean }): string {
+function toolNotes(options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; callerScopedOnly?: boolean }): string {
+	if (options?.callerScopedOnly) return CALLER_SCOPED_TOOL_NOTE;
 	const parts = [TOOL_PRIORITY_NOTE];
 	if (options?.acpToolsDirect) parts.push(ACP_TOOL_NOTE);
 	if (options?.codemodeOnly) parts.push(CODEMODE_NOTE);
@@ -716,6 +736,22 @@ export interface StreamSimpleDeps {
 	 *  adapt to the catalog the engine actually got; omitted in tests,
 	 *  which reads as "the configured mode is authoritative". */
 	hasActiveTool?: (name: string) => boolean;
+	/** Whether a tool name is registered on the Pi session (pi.getAllTools).
+	 *  Used to distinguish caller-scoped tools (not registered on Pi) from
+	 *  normal session turns. */
+	hasRegisteredTool?: (name: string) => boolean;
+	/** Isolated worker lane for caller-scoped tools (ACP only). When present
+	 *  and the turn declares caller-scoped tools, streamSimple delegates here
+	 *  instead of short-circuiting. */
+	callerScopedStreamSimple?: (
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: SimpleStreamOptions,
+	) => AssistantMessageEventStream | undefined;
+	/** True when this streamSimple instance IS the isolated caller-scoped
+	 *  worker lane: forces ephemeral conversations, uses CALLER_SCOPED_TOOL_NOTE,
+	 *  and skips caller-scoped delegation/short-circuiting. */
+	callerScopedWorker?: boolean;
 	/** Per-provider handoff runtime: the mode each session key's last
 	 *  dispatched turn used (continuations must settle under the same
 	 *  contract as the parked turn) and consecutive warm-session rebuild
@@ -1592,6 +1628,8 @@ export interface DriverDeps {
 	engine: "stream-json" | "acp";
 	/** Live pi-side tool visibility (see StreamSimpleDeps). */
 	hasActiveTool?: (name: string) => boolean;
+	/** Isolated caller-scoped worker lane (see StreamSimpleDeps). */
+	callerScopedWorker?: boolean;
 	/** Per-provider handoff runtime (see StreamSimpleDeps). */
 	handoffRuntime?: {
 		mode: Map<string, "digest" | "sync">;
@@ -1835,7 +1873,10 @@ async function runTurnDriver(
 	// conversation: never reuse or mutate the live session's SessionStore
 	// binding, never claim dead/stranded tool results, and never arm
 	// background watchers for throwaway turns.
-	const ephemeral = options?.cacheRetention === "none" || options?.disableContinuation === true;
+	const ephemeral =
+		Boolean(deps.callerScopedWorker) ||
+		options?.cacheRetention === "none" ||
+		options?.disableContinuation === true;
 	const existing = ephemeral ? null : store.get(key);
 	const compactionHandoff =
 		!ephemeral && !existing?.conversationId && Boolean(deps.pendingCompactionHandoff?.has(key));
@@ -2156,7 +2197,7 @@ async function runTurnDriver(
 		// steers must land strictly after this index. Synthetic prompts (late
 		// strands, resume, compaction seeding) do NOT open one - their context
 		// may still hold undelivered steers.
-		if (!resume && !compactionResume && late.length === 0) {
+		if (!ephemeral && !resume && !compactionResume && late.length === 0) {
 			steerCursors.set(key, { dispatchedAt: messageCount, deliveredThrough: 0 });
 		}
 		const handoffRuntime = deps.handoffRuntime;
@@ -2409,10 +2450,13 @@ async function runTurnDriver(
 						};
 					})()
 				: undefined;
+		const promptNoteOpts = deps.callerScopedWorker
+			? { callerScopedOnly: true }
+			: { codemodeOnly: codemodeNote, acpToolsDirect };
 		const fullPrompt =
 			(late.length > 0
 				? buildLateResultPrompt(late, deliveredPrompt || undefined)
-				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect })) +
+				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, promptNoteOpts)) +
 			stageImageNote(runImages);
 		if (!syncTurn) {
 			try {
@@ -2819,15 +2863,14 @@ export function createStreamSimple(
 	return function streamSimple(model, context, options) {
 		const stream = createAssistantMessageEventStream();
 
-		// Short-circuit pi-observational-memory background workers.
-		// Observational memory workers declare caller-scoped tools (record_observations,
-		// record_reflections, drop_observations). Antigravity models run in a closed backend
-		// process with their own tool execution loop and do not support caller-scoped tools.
-		// If dispatched to agy, the model sees tool instructions without tools and enters
-		// an autonomous loop searching the disk for their implementation.
-		// Returning a clean stop with empty content triggers OM's empty-observer backoff,
-		// preventing high-frequency retries on subsequent turns.
-		if (isObservationalMemoryContext(context)) {
+		// Route or short-circuit caller-scoped tool contexts (e.g. observational
+		// memory background workers). On ACP with an isolated worker lane, delegate
+		// to that lane so the caller's tools are exposed on a dedicated MCP route.
+		// Otherwise (stream-json or unconfigured), short-circuit with a clean stop
+		// so agy does not run blind without the declared tools.
+		if (!deps.callerScopedWorker && hasCallerScopedTools(context, deps.hasRegisteredTool)) {
+			const delegated = deps.callerScopedStreamSimple?.(model, context, options);
+			if (delegated) return delegated;
 			if (!warnedObservationalMemoryMismatch) {
 				warnedObservationalMemoryMismatch = true;
 				deps.log?.(
@@ -2835,7 +2878,7 @@ export function createStreamSimple(
 					{
 						reason: "observational-memory-unsupported",
 						message:
-							"Observational memory background workers cannot run against Antigravity models (caller-scoped tools unsupported). Configure a dedicated model under 'observational-memory.model' in settings.json.",
+							"Caller-scoped background worker tools cannot run on this Antigravity engine without an isolated ACP worker route. Use ACP engine or configure a dedicated model under 'observational-memory.model' in settings.json.",
 					},
 					"warn",
 				);
@@ -2908,6 +2951,7 @@ export function createStreamSimple(
 				pendingCompactionHandoff: deps.pendingCompactionHandoff,
 				handoffRuntime,
 				hasActiveTool: deps.hasActiveTool,
+				callerScopedWorker: deps.callerScopedWorker,
 				// Record the engine of the driver that will ACTUALLY run: if the
 				// ACP driver is absent, the config switch falls back to stream,
 				// and keying the session as @acp would store a stream

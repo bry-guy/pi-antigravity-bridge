@@ -23,13 +23,16 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
+	CALLER_SCOPED_TOOL_NOTE,
+	TOOL_PRIORITY_NOTE,
 	ToolRoundTrips,
 	createStreamSimple,
+	hasCallerScopedTools,
 	isObservationalMemoryContext,
 	_resetObservationalMemoryWarnedForTesting,
 } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { DriverActivity, DriverTurnRequest } from "../src/driver.js";
+import type { DriverActivity, DriverTurnRequest, TurnDriver, TurnHandle, TurnOutcome } from "../src/driver-types.js";
 
 const model: Model<Api> = {
 	id: "gemini-flash",
@@ -226,5 +229,198 @@ describe("Observational Memory short-circuit guard", () => {
 		// Exactly one warning logged across both calls
 		const warnings = logged.filter((l) => l.level === "warn" && l.msg === "turn-warning");
 		assert.equal(warnings.length, 1, "Warning must be emitted only once per process");
+	});
+
+	it("detects arbitrary caller-scoped tools when hasRegisteredTool is provided", () => {
+		const registered = new Set(["read", "bash"]);
+		const privateCtx: TranscriptContext = normalizeContext({
+			messages: [
+				{
+					role: "system",
+					content: "Review worker",
+					timestamp: Date.now(),
+					toolsAdded: [
+						{ name: "submit_finding", description: "Submit finding", parameters: { type: "object" } },
+					],
+				},
+				{ role: "user", content: "Review this diff.", timestamp: Date.now() },
+			],
+		});
+		const registeredCtx: TranscriptContext = normalizeContext({
+			messages: [
+				{
+					role: "system",
+					content: "Main chat",
+					timestamp: Date.now(),
+					toolsAdded: [
+						{ name: "read", description: "Read file", parameters: { type: "object" } },
+					],
+				},
+				{ role: "user", content: "Read foo.ts", timestamp: Date.now() },
+			],
+		});
+
+		assert.equal(hasCallerScopedTools(privateCtx, (n) => registered.has(n)), true);
+		assert.equal(hasCallerScopedTools(registeredCtx, (n) => registered.has(n)), false);
+	});
+
+	it("runs caller-scoped tools on an isolated ACP worker lane across toolUse -> toolResult", async () => {
+		const store = new SessionStore(tmpStorePath());
+		const mainSeen = { calls: 0 };
+		const mainDriver = fakeDriver(mainSeen);
+		const mainRoundTrips = new ToolRoundTrips(mainDriver as any);
+
+		// Scripted worker driver that supports pushExternal + reentry() for a single parked turn.
+		const workerRequests: DriverTurnRequest[] = [];
+		let activeWorkerHandle: TurnHandle | null = null;
+		let finishOutcome!: (o: TurnOutcome) => void;
+		const queue: Array<DriverActivity | null> = [];
+		const waiters: Array<(a: DriverActivity | null) => void> = [];
+		const pushActivity = (a: DriverActivity | null) => {
+			const w = waiters.shift();
+			if (w) w(a);
+			else queue.push(a);
+		};
+		const workerDriver: TurnDriver = {
+			get state() {
+				return activeWorkerHandle ? "running" : "idle";
+			},
+			get activeHandle() {
+				return activeWorkerHandle;
+			},
+			snapshot() {
+				return { state: activeWorkerHandle ? "running" : "idle", conversationId: "worker-conv-1" } as any;
+			},
+			reentry() {
+				return activeWorkerHandle;
+			},
+			kickIdle() {},
+			onTurnEnd: undefined,
+			async run(req: DriverTurnRequest): Promise<TurnHandle> {
+				workerRequests.push(req);
+				const outcome = new Promise<TurnOutcome>((r) => {
+					finishOutcome = r;
+				});
+				const handle: TurnHandle = {
+					id: "worker-turn-1",
+					outcome,
+					next: () => {
+						if (queue.length > 0) return Promise.resolve(queue.shift()!);
+						return new Promise<DriverActivity | null>((r) => waiters.push(r));
+					},
+					pushExternal: (a) => pushActivity(a),
+				};
+				activeWorkerHandle = handle;
+				return handle;
+			},
+			async close() {},
+		};
+		const workerRoundTrips = new ToolRoundTrips(workerDriver, undefined, {
+			escalateAfterMs: 0,
+		});
+		const workerStreamSimple = createStreamSimple({
+			entries: [],
+			store,
+			acpDriver: workerDriver,
+			roundTrips: workerRoundTrips,
+			engine: "acp",
+			callerScopedWorker: true,
+		});
+		const streamSimple = createStreamSimple({
+			entries: [],
+			store,
+			acpDriver: mainDriver as any,
+			roundTrips: mainRoundTrips,
+			engine: "acp",
+			hasRegisteredTool: (n) => n === "read" || n === "bash",
+			callerScopedStreamSimple: (m, ctx, opts) => workerStreamSimple(m, ctx, opts),
+		});
+
+		const baseSystem = {
+			role: "system" as const,
+			content: "You are the observer.",
+			timestamp: Date.now(),
+			toolsAdded: [
+				{
+					name: "record_observations",
+					description: "Record durable observations",
+					parameters: { type: "object", properties: { items: { type: "array" } } },
+				},
+			],
+		};
+		const userMsg = {
+			role: "user" as const,
+			content: "Extract observations from this chunk.",
+			timestamp: Date.now(),
+		};
+
+		// Turn 1: worker parks a record_observations MCP call and returns toolUse.
+		const turn1Stream = streamSimple(model, normalizeContext({ messages: [baseSystem, userMsg] }));
+		// Wait a tick for workerDriver.run to set activeWorkerHandle.
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(mainSeen.calls, 0, "Main driver must never run caller-scoped worker calls");
+		assert.equal(workerRequests.length, 1);
+		assert.equal(workerRequests[0].conversationId, null, "Worker must always start a fresh conversation");
+		assert.ok(workerRequests[0].prompt.includes(CALLER_SCOPED_TOOL_NOTE));
+		assert.ok(!workerRequests[0].prompt.includes(TOOL_PRIORITY_NOTE));
+
+		const mcpCallPromise = workerRoundTrips.onToolCall(
+			"mcp-call-1",
+			"record_observations",
+			{ items: [{ text: "fact 1" }] },
+			new AbortController().signal,
+		);
+
+		const turn1Result = await turn1Stream.result();
+		assert.equal(turn1Result.stopReason, "toolUse");
+		const toolCall = turn1Result.content.find((b) => b.type === "toolCall") as
+			| { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
+			| undefined;
+		assert.ok(toolCall, "Expected toolCall block for record_observations");
+		assert.equal(toolCall.name, "record_observations");
+		assert.deepEqual(toolCall.arguments, { items: [{ text: "fact 1" }] });
+		assert.equal(mainRoundTrips.pendingIds.length, 0, "Main roundTrips must stay untouched");
+
+		// Turn 2: caller executes record_observations locally and returns toolResult.
+		const turn2Context = normalizeContext({
+			messages: [
+				baseSystem,
+				userMsg,
+				turn1Result,
+				{
+					role: "toolResult",
+					toolCallId: toolCall.id,
+					toolName: "record_observations",
+					content: [{ type: "text", text: "Recorded 1 new observation." }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			],
+		});
+
+		const turn2Stream = streamSimple(model, turn2Context);
+		const mcpAck = await mcpCallPromise;
+		assert.equal("escalated" in mcpAck, false);
+		if (!("escalated" in mcpAck)) {
+			assert.equal(mcpAck.content[0].text, "Recorded 1 new observation.");
+		}
+
+		// Worker emits final confirmation text and settles the turn.
+		pushActivity({ type: "text", delta: "Done recording observations." });
+		pushActivity(null);
+		activeWorkerHandle = null;
+		finishOutcome({
+			status: "OK",
+			response: "Done recording observations.",
+			conversationId: "worker-conv-1",
+			finished: true,
+			aborted: false,
+		});
+
+		const turn2Result = await turn2Stream.result();
+		assert.equal(turn2Result.stopReason, "stop");
+		const textBlock = turn2Result.content.find((b) => b.type === "text") as { text: string } | undefined;
+		assert.equal(textBlock?.text, "Done recording observations.");
+		assert.equal(workerRequests.length, 1, "Continuation must re-enter the parked worker handle, not spawn a new turn");
 	});
 });

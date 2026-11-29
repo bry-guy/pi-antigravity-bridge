@@ -19,6 +19,7 @@
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
+import { getCurrentTools, type Tool as PiTool } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -97,6 +98,7 @@ import {
 	bridgeRealm,
 	liveSessionId,
 	type BridgeEndpoint,
+	type ExtraRouteHandle,
 	type RealmSession,
 } from "../src/runtime.js";
 import {
@@ -222,6 +224,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// MCP bridge handle, declared early: the ACP engine reads the bridge port
 	// at session/new / session/load time.
 	let mcpHandle: BridgeEndpoint | null = null;
+	// Isolated ACP worker lane for caller-scoped tools (e.g. observational memory):
+	// dedicated route, lazy AcpDriver, and ToolRoundTrips so background workers
+	// never touch the main chat's turn queue, SessionStore, or Pi tool surface.
+	let workerMcpRoute: ExtraRouteHandle | null = null;
+	let activeWorkerTools: PiTool[] = [];
 	let currentSessionManager: unknown;
 	let lastConversationId: string | undefined;
 	let realmSession: RealmSession | null = null;
@@ -717,6 +724,53 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			fileLog.log("handoff-toast-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
 	});
+	const workerAcpDriver = new AcpDriver({
+		bin: binary,
+		binArgs: ["acp"],
+		isolateHome: true,
+		usageEstimate: () => "off",
+		sessionOpTimeoutMs: () => loadConfig().acp.sessionTimeoutMs,
+		sessionRetryOnTimeout: () => loadConfig().acp.sessionRetryOnTimeout,
+		// Deny any native agy permission requests fail-closed even when
+		// skipPermissions is enabled for the main chat.
+		permissionPolicy: () => "deny",
+		gateActive: () => true,
+		log: acpLog,
+		mcpServers: () => {
+			const route = workerMcpRoute;
+			if (!route) return [];
+			return [
+				{
+					name: "pi-bridge",
+					type: "http",
+					url: `http://127.0.0.1:${route.port}/mcp`,
+					headers: [{ name: TOKEN_HEADER, value: route.token }],
+				},
+			];
+		},
+	});
+	const workerRoundTrips = new ToolRoundTrips(
+		workerAcpDriver,
+		(s, d, level) =>
+			fileLog.log(
+				s,
+				d,
+				level ?? (s === "round-trip-fail" ? "warn" : "debug"),
+			),
+		{ escalateAfterMs: 0 },
+	);
+	workerAcpDriver.onTurnEnd = () => {
+		workerRoundTrips.failAll(FAIL_REASON_TURN_END);
+	};
+	const workerStreamSimple = createStreamSimple({
+		entries,
+		store,
+		acpDriver: workerAcpDriver,
+		roundTrips: workerRoundTrips,
+		engine: "acp",
+		callerScopedWorker: true,
+		log: fileLog.log.bind(fileLog),
+	});
 	const streamSimple = createStreamSimple({
 		entries,
 		store,
@@ -731,6 +785,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		gateUnavailable: () => gateUnavailable,
 		pendingCompactionHandoff,
 		hasActiveTool: (name) => pi.getActiveTools().includes(name),
+		hasRegisteredTool: (name) => pi.getAllTools().some((t) => t.name === name),
+		callerScopedStreamSimple:
+			engine === "acp"
+				? (model, context, options) => {
+						if (!workerMcpRoute) return undefined;
+						activeWorkerTools = getCurrentTools(context.messages);
+						return workerStreamSimple(model, context, options);
+					}
+				: undefined,
 		engine,
 		log: fileLog.log.bind(fileLog),
 	});
@@ -1149,6 +1212,29 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		);
 		if (r.ok && r.handle) {
 			mcpHandle = r.handle;
+			if (engine === "acp") {
+				workerMcpRoute?.remove();
+				workerMcpRoute = realmSession.addExtraRoute({
+					listTools: () =>
+						activeWorkerTools.map((t) => ({
+							name: t.name,
+							description: t.description ?? "",
+							inputSchema: serializeToolSchema(t.parameters),
+						})),
+					onToolCall: (callId, name, args, signal) => {
+						if (!activeWorkerTools.some((t) => t.name === name)) {
+							return Promise.resolve({
+								content: [{ type: "text", text: `Tool ${name} is not declared for this worker call` }],
+								isError: true,
+							});
+						}
+						return workerRoundTrips.onToolCall(callId, name, args, signal).then((res) => {
+							if (!("escalated" in res)) return res;
+							return formatEscalatedAck(res);
+						});
+					},
+				});
+			}
 			// Entries a crashed delegation left suppressed are healed here,
 			// but only when no live delegation is in
 			// flight anywhere (marker-aware heal). A blind re-enable used to
@@ -1317,6 +1403,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		activeUi = null;
 		const h = mcpHandle;
 		mcpHandle = null;
+		const wr = workerMcpRoute;
+		workerMcpRoute = null;
+		activeWorkerTools = [];
 		try {
 			// "recycle", NOT "shutdown": pi fires session_shutdown on /new, /resume
 			// and /fork (docs/extensions.md session lifecycle), not only on process
@@ -1328,7 +1417,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// ("quit") - the connection kill is identical and nothing runs after.
 			await streamDriver.close("recycle", "session shutdown");
 			await acpDriver.close("recycle", "session shutdown");
+			await workerAcpDriver.close("recycle", "session shutdown");
 			roundTrips.failAll(FAIL_REASON_SHUTDOWN);
+			workerRoundTrips.failAll(FAIL_REASON_SHUTDOWN);
+			wr?.remove();
 			await h?.close();
 			hiddenBridgeTools.clear();
 		} finally {
