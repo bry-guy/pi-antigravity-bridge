@@ -732,9 +732,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		sessionOpTimeoutMs: () => loadConfig().acp.sessionTimeoutMs,
 		sessionRetryOnTimeout: () => loadConfig().acp.sessionRetryOnTimeout,
 		// Deny any native agy permission requests fail-closed even when
-		// skipPermissions is enabled for the main chat.
+		// skipPermissions is enabled for the main chat, while allowing only
+		// the declared caller-scoped MCP tools on our isolated pi-bridge route.
 		permissionPolicy: () => "deny",
 		gateActive: () => true,
+		onPermissionRequest: async (req) => {
+			const tc = req.toolCall as { name?: string; title?: string } | undefined;
+			const tcName = tc?.name ?? "";
+			const title = tc?.title ?? "";
+			const allowed = activeWorkerTools.some(
+				(t) => tcName === `mcp_pi-bridge_${t.name}` || title === `Run mcp_pi-bridge_${t.name}`,
+			);
+			if (!allowed) return undefined;
+			const allowOpt = req.options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));
+			return allowOpt?.optionId;
+		},
 		log: acpLog,
 		mcpServers: () => {
 			const route = workerMcpRoute;
