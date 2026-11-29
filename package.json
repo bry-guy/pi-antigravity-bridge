@@ -37,5 +37,10 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/EstebanForge/pi-extensions.git"
+  },
+  "pi": {
+    "extensions": [
+      "./packages/pi-antigravity-bridge/extensions"
+    ]
   }
 }
