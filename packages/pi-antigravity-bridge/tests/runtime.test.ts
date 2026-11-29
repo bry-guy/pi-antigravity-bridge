@@ -385,3 +385,53 @@ test("an approval park with no streaming antigravity turn denies with the delega
 		await s1.leave();
 	}
 });
+
+test("bridgeRealm routes sessionless caller-scoped calls across multiple sessions (reentry > idle > busy)", async () => {
+	withTmpAgentDir();
+	const realm = bridgeRealm();
+	let s1Status: "reentry" | "idle" | "busy" | false = "busy";
+	let s2Status: "reentry" | "idle" | "busy" | false = "idle";
+
+	const s1 = realm.join({
+		sessionId: () => "sess-1",
+		streamSimple: makeStream("from-1"),
+		hasActiveTurn: () => false,
+		conversationId: () => "conv-1",
+		callerScopedStatus: () => s1Status,
+	});
+	const s2 = realm.join({
+		sessionId: () => "sess-2",
+		streamSimple: makeStream("from-2"),
+		hasActiveTurn: () => false,
+		conversationId: () => "conv-2",
+		callerScopedStatus: () => s2Status,
+	});
+
+	try {
+		const ctx = { messages: [] } as unknown as TranscriptContext;
+
+		// Prefers idle member over busy member.
+		const idleOut = await realm.streamSimple(dummyModel, ctx).result();
+		assert.equal((idleOut.content[0] as { text: string }).text, "from-2");
+
+		// Reentry wins over idle so Turn 2 toolResult returns to the parked worker lane.
+		s1Status = "reentry";
+		const reentryOut = await realm.streamSimple(dummyModel, ctx).result();
+		assert.equal((reentryOut.content[0] as { text: string }).text, "from-1");
+
+		// Falls back to busy when all worker lanes are busy.
+		s1Status = "busy";
+		s2Status = "busy";
+		const busyOut = await realm.streamSimple(dummyModel, ctx).result();
+		assert.equal((busyOut.content[0] as { text: string }).text, "from-1");
+
+		// Non-caller-scoped sessionless calls still fail closed with multiple sessions.
+		s1Status = false;
+		s2Status = false;
+		const refused = await realm.streamSimple(dummyModel, ctx).result();
+		assert.equal(refused.stopReason, "error");
+	} finally {
+		await s2.leave();
+		await s1.leave();
+	}
+});

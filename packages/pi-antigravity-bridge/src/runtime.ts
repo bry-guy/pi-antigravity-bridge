@@ -60,11 +60,15 @@ export type BridgeStreamSimple = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
+export type CallerScopedStatus = "reentry" | "idle" | "busy" | false;
+
 export interface SessionPort {
 	sessionId(): string | undefined;
 	streamSimple: BridgeStreamSimple;
 	hasActiveTurn(): boolean;
 	conversationId(): string | undefined;
+	/** Optional: claim a sessionless caller-scoped call in multi-session realms. */
+	callerScopedStatus?: (context: TranscriptContext) => CallerScopedStatus;
 }
 
 /** A session's view of the bridge listener. `token` is the session's own
@@ -126,7 +130,7 @@ class Realm implements BridgeRealm {
 	}
 
 	readonly streamSimple: BridgeStreamSimple = (model, context, options) => {
-		const member = this.#memberFor(options?.sessionId);
+		const member = this.#memberFor(options?.sessionId, context);
 		if (!member) return refusedStream(model, "Antigravity bridge: no live session in this process");
 		return member.port.streamSimple(model, context, options);
 	};
@@ -167,7 +171,7 @@ class Realm implements BridgeRealm {
 		await this.#teardown();
 	}
 
-	#memberFor(sessionId: string | undefined): Member | undefined {
+	#memberFor(sessionId: string | undefined, context?: TranscriptContext): Member | undefined {
 		const members = [...this.#members];
 		if (sessionId) {
 			// Prefer newest member when a reload temporarily overlaps two sessions with the same id.
@@ -178,8 +182,21 @@ class Realm implements BridgeRealm {
 				const id = members[i].port.sessionId();
 				if (id !== undefined && sessionId.startsWith(`${id}:`)) return members[i];
 			}
+			return members.length === 1 ? members[0] : undefined;
 		}
-		return members.length === 1 ? members[0] : undefined;
+		if (members.length === 1) return members[0];
+		if (members.length > 1 && context) {
+			let idle: Member | undefined;
+			let busy: Member | undefined;
+			for (const m of members) {
+				const status = m.port.callerScopedStatus?.(context);
+				if (status === "reentry") return m;
+				if (status === "idle" && !idle) idle = m;
+				else if (status === "busy" && !busy) busy = m;
+			}
+			return idle ?? busy;
+		}
+		return undefined;
 	}
 
 	async #attach(

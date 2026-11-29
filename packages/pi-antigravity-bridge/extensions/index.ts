@@ -46,6 +46,7 @@ import {
 	createStreamSimple,
 	defaultEscalateAfterMs,
 	formatEscalatedAck,
+	hasCallerScopedTools,
 	answerPoll,
 	rotateSessionOnCompaction,
 	sessionKey,
@@ -818,6 +819,23 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			conversationId: () =>
 				(engine === "acp" ? acpDriver.snapshot().conversationId : streamDriver.snapshot().conversationId)
 				?? lastConversationId,
+			callerScopedStatus: (context) => {
+				if (engine !== "acp" || !workerMcpRoute) return false;
+				if (!hasCallerScopedTools(context, (name) => pi.getAllTools().some((t) => t.name === name))) return false;
+				const tracked = new Set([...workerRoundTrips.pendingIds, ...workerRoundTrips.deadIds]);
+				if (
+					tracked.size > 0 &&
+					context.messages.some(
+						(m) =>
+							m.role === "toolResult" &&
+							typeof (m as { toolCallId?: unknown }).toolCallId === "string" &&
+							tracked.has((m as { toolCallId: string }).toolCallId),
+					)
+				) {
+					return "reentry";
+				}
+				return workerAcpDriver.activeHandle === null ? "idle" : "busy";
+			},
 		});
 
 	pi.registerProvider("antigravity", {
