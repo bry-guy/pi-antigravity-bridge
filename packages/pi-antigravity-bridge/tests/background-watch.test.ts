@@ -120,16 +120,21 @@ test("watcher caps and wakes with gave-up wording", async () => {
 	assert.match(wakes[0]!, /UNTRUSTED/);
 });
 
-test("spurious arm with no task logs stops silently without waking", async () => {
+test("spurious arm with no task logs stops silently and records settlement without waking", async () => {
 	const clock = makeClock();
 	const wakes: string[] = [];
+	const settles: Array<{ outcome: string; taskIds: number[] }> = [];
 	const scanner: Scanner = async () => [];
-	const watch = armBackgroundWatch(makeOpts(clock, scanner, (c) => wakes.push(c)));
+	const watch = armBackgroundWatch({
+		...makeOpts(clock, scanner, (c) => wakes.push(c)),
+		onSettle: (r) => settles.push(r),
+	});
 	for (let i = 0; i < 12 && !watch.stopped; i++) {
 		await clock.sleep(5_000);
 	}
 	assert.equal(watch.stopped, true);
 	assert.equal(wakes.length, 0);
+	assert.deepEqual(settles, [{ outcome: "spurious", taskIds: [] }]);
 });
 
 test("a task log appearing mid-watch joins the tracked set", async () => {
@@ -188,4 +193,17 @@ test("rearmPlansFromEntries plans only armed-without-settled records", () => {
 		{ customType: "unrelated", data: { kind: "armed", conversationId: "c3", turnStartMs: 30, armedAt: 400 } },
 	]);
 	assert.deepEqual(plans, [{ conversationId: "c2", turnStartMs: 20, armedAt: 300 }]);
+});
+
+test("rearmPlansFromEntries drops superseded older armed records on the same conversation", () => {
+	// c1 has an orphaned older arm superseded by a later settled arm -> nothing to re-arm.
+	// c2 has two unsettled arms -> only the latest re-arms.
+	const plans = rearmPlansFromEntries([
+		{ customType: "agy-background-watch", data: { kind: "armed", conversationId: "c1", turnStartMs: 10, armedAt: 100 } },
+		{ customType: "agy-background-watch", data: { kind: "armed", conversationId: "c1", turnStartMs: 20, armedAt: 200 } },
+		{ customType: "agy-background-watch", data: { kind: "settled", conversationId: "c1", armedAt: 200, settledAt: 230, taskIds: [5] } },
+		{ customType: "agy-background-watch", data: { kind: "armed", conversationId: "c2", turnStartMs: 30, armedAt: 300 } },
+		{ customType: "agy-background-watch", data: { kind: "armed", conversationId: "c2", turnStartMs: 40, armedAt: 400 } },
+	]);
+	assert.deepEqual(plans, [{ conversationId: "c2", turnStartMs: 40, armedAt: 400 }]);
 });

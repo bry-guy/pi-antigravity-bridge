@@ -20,6 +20,7 @@ function withoutAgyEnvs(run: () => void): void {
 		"AGY_WEB_TOOLS",
 		"AGY_DIGEST",
 		"AGY_SYSTEM_PROMPT",
+		"AGY_BACKGROUND_WATCH",
 		"AGY_SKIP_PERMISSIONS",
 		"AGY_READONLY",
 		"AGY_ACP_SESSION_RETRY",
@@ -153,6 +154,25 @@ test("config: systemPrompt defaults on and round-trips through load/save", () =>
 	}
 });
 
+test("config: backgroundWatch defaults off, round-trips through load/save, and honors AGY_BACKGROUND_WATCH", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			assert.equal(loadConfig(p).backgroundWatch, false);
+			saveConfig({ backgroundWatch: true }, p);
+			assert.equal(loadConfig(p).backgroundWatch, true);
+			saveConfig({ mode: "plan" }, p);
+			assert.equal(loadConfig(p).backgroundWatch, true);
+			process.env.AGY_BACKGROUND_WATCH = "off";
+			assert.equal(loadConfig(p).backgroundWatch, false);
+			process.env.AGY_BACKGROUND_WATCH = "1";
+			assert.equal(loadConfig(p).backgroundWatch, true);
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
 // --- issue #23: config.json boolean keys accept the /agy vocabulary -------
 // The README and /agy speak on/off, so hand editors write "off"/"false" as
 // STRINGS. Any non-empty string is truthy, which silently enabled every
@@ -202,6 +222,7 @@ test("config: boolean junk falls back to the per-key default with a parse warnin
 				["webTools", "disabled", false],
 				["digest", "", true],
 				["systemPrompt", [], true],
+				["backgroundWatch", "maybe", false],
 			];
 			for (const [key, junk, expectedDefault] of cases) {
 				fs.writeFileSync(p, JSON.stringify({ [key]: junk }));

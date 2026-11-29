@@ -64,7 +64,7 @@ export function looksBackgroundNativeCall(args: Record<string, unknown>): boolea
 	return typeof v === "number" && Number.isFinite(v) && v > 0;
 }
 
-export type WatchOutcome = "settled" | "gaveup";
+export type WatchOutcome = "settled" | "gaveup" | "spurious";
 
 export interface WakeTaskView {
 	id: number;
@@ -72,7 +72,7 @@ export interface WakeTaskView {
 	tailText: string;
 }
 
-export function buildTaskWakeContent(tasks: WakeTaskView[], outcome: WatchOutcome, elapsedS: number): string {
+export function buildTaskWakeContent(tasks: WakeTaskView[], outcome: "settled" | "gaveup", elapsedS: number): string {
 	const header =
 		outcome === "settled"
 			? `Antigravity background task watcher: no writer observed on ${tasks.map((t) => `task-${t.id}`).join(", ")} for a while (watched ${elapsedS}s). This is a liveness reading, not a completion fact.`
@@ -130,9 +130,10 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 			if (!everSeen) {
 				if (now() - startedAt >= quietMs) {
 					// Spurious arm: the flagged call left no task log (foreground or
-					// instant completion). Silent stop, no wake.
+					// instant completion). Record settlement so reload cannot re-arm it.
 					opts.log?.("background-watch-spurious", { conversationId: opts.conversationId }, "info");
 					stopped = true;
+					opts.onSettle?.({ outcome: "spurious", taskIds: [] });
 					return;
 				}
 			} else if (tracked.size > 0 && [...tracked.values()].every((t) => isSettled(t, now(), quietMs))) {
@@ -148,7 +149,7 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 	const isSettled = (t: TrackedTask, at: number, quiet: number): boolean =>
 		!t.task.active && at - t.unchangedSince >= quiet;
 
-	const finish = async (outcome: WatchOutcome, tracked: Map<number, TrackedTask>): Promise<void> => {
+	const finish = async (outcome: "settled" | "gaveup", tracked: Map<number, TrackedTask>): Promise<void> => {
 		stopped = true;
 		const views: WakeTaskView[] = [];
 		for (const t of tracked.values()) {
@@ -160,7 +161,10 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 			}
 			views.push({ id: t.task.id, logPath: t.task.logPath, tailText });
 		}
-		if (views.length === 0) return;
+		if (views.length === 0) {
+			opts.onSettle?.({ outcome: "spurious", taskIds: [] });
+			return;
+		}
 		const elapsedS = Math.round((now() - startedAt) / 1000);
 		opts.onSettle?.({ outcome, taskIds: views.map((v) => v.id) });
 		opts.log?.("background-watch-wake", { conversationId: opts.conversationId, outcome, tasks: views.map((v) => v.id), elapsedS }, "info");
@@ -203,23 +207,28 @@ export interface RearmPlan {
 	armedAt: number;
 }
 
-/** Plans re-arm for armed records whose settled twin (same conversationId +
- *  armedAt) never landed — module death between arm and settle (issue: pi
- *  wipes extension module state on /new, /resume, /fork, /reload while the
- *  agy-side task keeps running). */
+/** Plans re-arm for the latest armed record per conversation whose settled
+ *  twin never landed. Earlier armed records on the same conversation were
+ *  superseded by a newer watch and must never resurrect old turns. */
 export function rearmPlansFromEntries(entries: BackgroundWatchEntryView[]): RearmPlan[] {
-	const armed = new Map<string, RearmPlan>();
+	const latestArmed = new Map<string, RearmPlan>();
 	const settled = new Set<string>();
 	for (const entry of entries) {
 		if (entry.customType !== "agy-background-watch") continue;
 		const d = entry.data as Partial<BackgroundWatchEntry> | undefined;
 		if (!d || typeof d !== "object" || typeof d.conversationId !== "string") continue;
-		const key = `${d.conversationId}:${d.armedAt}`;
 		if (d.kind === "armed" && typeof d.armedAt === "number") {
-			armed.set(key, { conversationId: d.conversationId, turnStartMs: d.turnStartMs ?? 0, armedAt: d.armedAt });
+			const prev = latestArmed.get(d.conversationId);
+			if (!prev || d.armedAt >= prev.armedAt) {
+				latestArmed.set(d.conversationId, {
+					conversationId: d.conversationId,
+					turnStartMs: d.turnStartMs ?? 0,
+					armedAt: d.armedAt,
+				});
+			}
 		} else if (d.kind === "settled" && typeof d.armedAt === "number") {
-			settled.add(key);
+			settled.add(`${d.conversationId}:${d.armedAt}`);
 		}
 	}
-	return [...armed.entries()].filter(([key]) => !settled.has(key)).map(([, plan]) => plan);
+	return [...latestArmed.values()].filter((plan) => !settled.has(`${plan.conversationId}:${plan.armedAt}`));
 }

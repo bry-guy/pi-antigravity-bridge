@@ -214,6 +214,11 @@ export interface AgyConfig {
 	 *  0 disables the guard. Next-turn effect.
 	 *  Env AGY_INACTIVITY_TIMEOUT_MIN wins over the file. */
 	inactivityTimeoutMin: number;
+	/** Watch agy-native background task logs and inject a follow-up wake turn
+	 *  when they go quiet. Default OFF (pi tools cover long commands and
+	 *  background work without false wakes on finished native run_command calls).
+	 *  Env AGY_BACKGROUND_WATCH wins over the file. */
+	backgroundWatch: boolean;
 	/** Approval gate over agy NATIVE tool calls (create_file, run_command,
 	 *  ...). pi tools agy calls already pass through pi's gates via the G9
 	 *  round-trip; this covers the rest. Default auto (off until a
@@ -234,6 +239,7 @@ const DEFAULTS: AgyConfig = {
 	bridgeTools: "all",
 	digest: true,
 	systemPrompt: true,
+	backgroundWatch: false,
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 5,
 	approvals: { gateMode: "auto", mode: "ask" },
@@ -476,6 +482,11 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		? ["1", "true", "on"].includes(envSys.toLowerCase())
 		: parseBoolish(file.systemPrompt, "systemPrompt", DEFAULTS.systemPrompt, parseWarnings);
 
+	const envBgWatch = process.env.AGY_BACKGROUND_WATCH;
+	const backgroundWatch = envBgWatch !== undefined
+		? ["1", "true", "on"].includes(envBgWatch.toLowerCase())
+		: parseBoolish(file.backgroundWatch, "backgroundWatch", DEFAULTS.backgroundWatch, parseWarnings);
+
 	// Turn caps, minutes. Env wins over the file (same pattern as mode).
 	const turnTimeoutMin = parseCapMinutes(
 		process.env.AGY_TURN_TIMEOUT_MIN ?? file.turnTimeoutMin,
@@ -538,6 +549,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		escalateLongTools,
 		digest,
 		systemPrompt,
+		backgroundWatch,
 		turnTimeoutMin,
 		inactivityTimeoutMin,
 		agent,
