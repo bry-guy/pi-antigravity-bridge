@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import {
 	normalizeContext,
 	type Api,
@@ -24,7 +24,7 @@ import {
 	type SimpleStreamOptions,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { DIGEST_PREAMBLE, ToolRoundTrips, createStreamSimple } from "../src/provider.js";
+import { DIGEST_PREAMBLE, ESCALATED_TIMEOUT_MS, ToolRoundTrips, createStreamSimple } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
 import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
 
@@ -315,4 +315,20 @@ test("late delivery: error results are flagged in the prompt", async () => {
 	assert.ok(seen.opts);
 	assert.match(seen.opts.prompt, /reported an error/);
 	assert.match(seen.opts.prompt, /exit code 1/);
+});
+
+test("an escalated call that times out settles quietly and leaves its late-delivery tombstone", async () => {
+	vi.useFakeTimers();
+	try {
+		const logs: Array<[string, string | undefined]> = [];
+		const rt = new ToolRoundTrips(fakeDriver({}), (event, _data, level) => logs.push([event, level]), { escalateAfterMs: 30 });
+		const call = rt.onToolCall("call-q", "bash", {}, new AbortController().signal);
+		await vi.advanceTimersByTimeAsync(30);
+		assert.deepEqual(await call, { escalated: true, callId: "call-q", name: "bash" });
+		await vi.advanceTimersByTimeAsync(ESCALATED_TIMEOUT_MS);
+		assert.deepEqual(logs.find(([event]) => event === "round-trip-fail"), ["round-trip-fail", "info"]);
+		assert.deepEqual(rt.deadIds, ["call-q"]);
+	} finally {
+		vi.useRealTimers();
+	}
 });

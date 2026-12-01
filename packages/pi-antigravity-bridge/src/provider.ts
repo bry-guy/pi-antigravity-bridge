@@ -1339,7 +1339,7 @@ export class ToolRoundTrips {
 		}
 	}
 
-	#fail(callId: string, reason: string): void {
+	#fail(callId: string, reason: string, level?: "info"): void {
 		const entry = this.#pending.get(callId);
 		if (!entry) return;
 		if (entry.kind === "rt") {
@@ -1360,7 +1360,7 @@ export class ToolRoundTrips {
 		if (entry.escalated) this.#escalations.settleFailed(callId, reason);
 		entry.reject!(new Error(reason));
 		this.#getDriver().kickIdle();
-		this.#log("round-trip-fail", { callId, name: entry.name, reason });
+		this.#log("round-trip-fail", { callId, name: entry.name, reason }, level);
 	}
 
 	/** Park the MCP call: inject into the live agy turn. Fast calls settle
@@ -1403,7 +1403,10 @@ export class ToolRoundTrips {
 					if (e.timer) {
 						clearTimeout(e.timer);
 						e.timer = setTimeout(() => {
-							this.#fail(callId, `escalated bridge call timed out after ${ESCALATED_TIMEOUT_MS / 60_000} minutes`);
+							// Quiet: by now pi has stopped (aborted, reloaded, switched model) or the tool
+							// is still running; the result is late-delivered if it arrives, and nobody can
+							// act on a warning half an hour after the fact.
+							this.#fail(callId, `escalated bridge call timed out after ${ESCALATED_TIMEOUT_MS / 60_000} minutes`, "info");
 						}, ESCALATED_TIMEOUT_MS);
 					}
 					this.#escalations.escalate(callId, e.name);
