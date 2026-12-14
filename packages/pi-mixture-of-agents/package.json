@@ -1,6 +1,6 @@
 {
   "name": "@estebanforge/pi-mixture-of-agents",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Mixture of Agents for Pi. Registers a virtual `moa` provider (presets selectable in /model) and a `/moa` command that runs one-shot passes plus a drill-down preset menu. Each preset fans out N reference models in parallel over a trimmed transcript, an aggregator synthesizes their outputs into guidance appended at the tail, and the aggregator becomes the acting model with the full tool schema intact.",
   "keywords": [
     "pi-package",
@@ -43,7 +43,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "^1.0.0",
-    "@earendil-works/pi-coding-agent": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.9.0",
     "@earendil-works/pi-tui": "^1.0.0",
     "typebox": "*"
   },

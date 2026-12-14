@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6 — 2026-12-10
+
+### Added
+
+- MoA preset models now carry pi 1.9.0's `label` field (`"multi-agent mix"`) so /model and model search mark them as local multi-agent orchestration presets rather than hosted endpoints. `rank` stays unset: pi resolves fuzzy `--model` lookups to the lowest rank, and unset keeps MoA presets in the same first tier as built-in providers. Pi peer floor moves to ^1.9.0, the first release carrying the field ([extensions/index.ts](extensions/index.ts)).
+
 ## 1.0.5 — 2026-11-25
 
 ### Changed

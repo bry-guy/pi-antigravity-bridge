@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	bridgeCallToolDef,
 	bridgeToolInfoDef,
+	bridgeCatalogSplit,
 	bridgedPiTools,
 	codemodeCatalog,
 	formatBridgeToolInfo,
@@ -43,11 +44,11 @@ describe("live Pi bridge catalog", () => {
 		expect(bridgedPiTools(all, active, "all", new Set(), "acp").map((t) => t.name)).toEqual(["web_search", "mcp:files", "read", "bash"]);
 		expect(bridgedPiTools(all, active, "all", new Set(), "stream-json").map((t) => t.name)).toEqual(["web_search", "mcp:files"]);
 	});
-	it("ACP admission is limited to the default builtins; codemode stays codemode-mode-only", () => {
+	it("ACP 'all' admits the seven defaults directly plus codemode; codemode mode keeps its projection", () => {
 		const active = all.map((tool) => tool.name);
 		const withCm = [...all, { name: "codemode", sourceInfo: { source: "builtin" } }];
 		const allActive = [...active, "codemode"];
-		expect(bridgedPiTools(withCm, allActive, "all", new Set(), "acp").map((t) => t.name)).toEqual(["web_search", "mcp:files", "read", "bash"]);
+		expect(bridgedPiTools(withCm, allActive, "all", new Set(), "acp").map((t) => t.name)).toEqual(["web_search", "mcp:files", "read", "bash", "codemode"]);
 		expect(bridgedPiTools(withCm, allActive, "codemode", new Set(), "acp").map((t) => t.name)).toEqual(["web_search", "mcp:files", "codemode"]);
 	});
 	it("ACP non-'all' modes keep the current catalog shape", () => {
@@ -74,6 +75,42 @@ describe("hybrid partition and proxy helpers", () => {
 		const { direct, proxied } = partitionBridgeTools(tools);
 		expect(direct.map((t) => t.name)).toEqual(["read", "edit", "write", "bash", "grep", "find", "ls"]);
 		expect(proxied.map((t) => t.name)).toEqual(["git_commit", "AskClaude"]);
+	});
+
+	it("promotes user extras to direct and never codemode, even when the file names them", () => {
+		const tools = [
+			{ name: "read", description: "Read file" },
+			{ name: "bash", description: "Run bash" },
+			{ name: "todo", description: "Track tasks", parameters: { type: "object", properties: { title: { type: "string" } } } },
+			{ name: "codemode", description: "Run scripts" },
+			{ name: "git_commit", description: "Commit" },
+		];
+		const { direct, proxied } = partitionBridgeTools(tools, new Set(["todo", "codemode", "absent_tool"]));
+		expect(direct.map((t) => t.name)).toEqual(["read", "bash", "todo"]);
+		expect(proxied.map((t) => t.name)).toEqual(["codemode", "git_commit"]);
+		// Without extras the old split holds.
+		const plain = partitionBridgeTools(tools);
+		expect(plain.direct.map((t) => t.name)).toEqual(["read", "bash"]);
+		expect(plain.proxied.map((t) => t.name)).toEqual(["todo", "codemode", "git_commit"]);
+	});
+
+	it("an extra appears in exactly one surface: direct in tools/list, absent from bridge_tool_info", () => {
+		// The invariant behind the two partition call sites (listTools and the
+		// bridge_tool_info handler must see the same split for the same file).
+		const authorized = [
+			{ name: "read", description: "Read file" },
+			{ name: "todo", description: "Track tasks", parameters: { type: "object", properties: { title: { type: "string" } } } },
+			{ name: "codemode", description: "Run scripts" },
+		];
+		const extras = new Set(["todo"]);
+		const promoted = partitionBridgeTools(authorized, extras);
+		expect(promoted.direct.map((t) => t.name)).toContain("todo");
+		const info = formatBridgeToolInfo(promoted.proxied, ["*"]);
+		expect(info.content[0].text).not.toContain("todo");
+		// Without the file, todo is proxied and info lists it.
+		const plain = partitionBridgeTools(authorized);
+		expect(plain.direct.map((t) => t.name)).not.toContain("todo");
+		expect(formatBridgeToolInfo(plain.proxied, ["*"]).content[0].text).toContain("todo");
 	});
 
 	it("formats requested tool schemas and reports missing or inactive names", () => {
@@ -200,8 +237,8 @@ describe("codemode catalog mode", () => {
 		expect(bridgedPiTools(allWithCm, active, "none", new Set(), "stream-json").map((t) => t.name)).toEqual([]);
 	});
 
-	it("keeps the all-mode builtin exclusion on stream-json", () => {
-		expect(bridgedPiTools(allWithCm, active, "all", new Set(), "stream-json").map((t) => t.name)).toEqual(["web_search", "mcp:files"]);
+	it("keeps the all-mode builtin exclusion on stream-json, codemode excepted (issue #55)", () => {
+		expect(bridgedPiTools(allWithCm, active, "all", new Set(), "stream-json").map((t) => t.name)).toEqual(["codemode", "web_search", "mcp:files"]);
 	});
 });
 
@@ -247,19 +284,33 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 		// stream-json keeps only the seven DEFAULT builtins native; builtin
 		// MCP/discovery tools run pi-side and ride the proxied pair.
 		expect(names(bridgedPiTools(tools, active, "all", new Set(), "stream-json"))).toEqual([
-			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search",
+			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "codemode",
 		]);
 		expect(names(bridgedPiTools(tools, active, "all", new Set(), "acp"))).toEqual([
-			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "read", "bash",
+			"mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "read", "bash", "codemode",
 		]);
 	});
 
-	it("keeps core non-default builtins and codemode out of all mode on both engines", () => {
+	it("keeps core non-default builtins out of all mode; codemode bridges when active (issue #55)", () => {
 		for (const engine of ["stream-json", "acp"] as const) {
 			const result = names(bridgedPiTools(tools, active, "all", new Set(), engine));
 			expect(result).not.toContain("powershell");
-			expect(result).not.toContain("codemode");
+			expect(result).toContain("codemode");
 		}
+	});
+
+	it("all mode routes codemode through the proxied pair on both engines (issue #55)", () => {
+		for (const engine of ["stream-json", "acp"] as const) {
+			const { direct, proxied } = partitionBridgeTools(bridgedPiTools(tools, active, "all", new Set(), engine));
+			expect(direct.map((t) => t.name)).toEqual(engine === "acp" ? ["read", "bash"] : []);
+			expect(proxied.map((t) => t.name)).toContain("codemode");
+		}
+	});
+
+	it("all mode drops codemode when inactive or session-hidden (issue #55)", () => {
+		const withoutCm = active.filter((n) => n !== "codemode");
+		expect(names(bridgedPiTools(tools, withoutCm, "all", new Set(), "acp"))).not.toContain("codemode");
+		expect(names(bridgedPiTools(tools, active, "all", new Set(["codemode"]), "stream-json"))).not.toContain("codemode");
 	});
 
 	it("admits builtin MCP and discovery tools in mcp mode alongside the adapter", () => {
@@ -310,7 +361,7 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 	it("routes builtin MCP tools to the proxied pair, never direct", () => {
 		const { direct, proxied } = partitionBridgeTools(bridgedPiTools(tools, active, "all", new Set(), "acp"));
 		expect(direct.map((t) => t.name)).toEqual(["read", "bash"]);
-		expect(proxied.map((t) => t.name)).toEqual(["mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search"]);
+		expect(proxied.map((t) => t.name)).toEqual(["mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search", "codemode"]);
 	});
 
 	it("admits builtin MCP tools in codemode mode too (the info/call pair carries them)", () => {
@@ -322,6 +373,48 @@ describe("pi 1.x builtin MCP and tool_search admission (issue #34)", () => {
 		const { direct, proxied } = codemodeCatalog(bridged);
 		expect(direct.map((t) => t.name)).toEqual(["codemode"]);
 		expect(proxied.map((t) => t.name)).toEqual(["mcp__srv__tool", "list_mcp_resources", "read_mcp_resource", "tool_search", "web_search"]);
+	});
+
+	describe("bridgeCatalogSplit: the split both surfaces must agree on", () => {
+		const authorized = [
+			{ name: "read", description: "Read file" },
+			{ name: "todo", description: "Track tasks", parameters: { type: "object", properties: { title: { type: "string" } } } },
+			{ name: "codemode", description: "Run scripts" },
+		];
+		const extras = new Set(["todo"]);
+
+		it("all mode: extras land direct and out of the pair listing", () => {
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode: "all", lean: false, extras });
+			expect(directDefs.map((t) => t.name)).toEqual(["read", "todo"]);
+			expect(proxiedForInfo.map((t) => t.name)).toEqual(["codemode"]);
+		});
+
+		it("codemode mode: extras stay in the pair listing even when the file names them", () => {
+			// The divergence Claude caught: listTools takes the codemodeCatalog
+			// branch (extras inert) while the old info handler still promoted.
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode: "codemode", lean: false, extras });
+			expect(directDefs.map((t) => t.name)).toEqual(["codemode"]);
+			expect(proxiedForInfo.map((t) => t.name)).toContain("todo");
+		});
+
+		it("lean: defaults stay direct but the pair listing serves the full authorized set", () => {
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode: "all", lean: true, extras });
+			expect(directDefs.map((t) => t.name)).toEqual(["read"]);
+			expect(proxiedForInfo.map((t) => t.name)).toEqual(["read", "todo", "codemode"]);
+		});
+
+		it("codemode + lean: codemode direct, pair listing full", () => {
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode: "codemode", lean: true, extras });
+			expect(directDefs.map((t) => t.name)).toEqual(["codemode"]);
+			expect(proxiedForInfo.map((t) => t.name)).toEqual(["read", "todo", "codemode"]);
+		});
+
+		it("mcp mode: extras apply to whatever the mode authorized", () => {
+			const mcpAuthorized = [{ name: "todo", description: "Track tasks" }];
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(mcpAuthorized, { mode: "mcp", lean: false, extras });
+			expect(directDefs.map((t) => t.name)).toEqual(["todo"]);
+			expect(proxiedForInfo).toEqual([]);
+		});
 	});
 
 	it("pi builds without sourceInfo keep the old behavior", () => {

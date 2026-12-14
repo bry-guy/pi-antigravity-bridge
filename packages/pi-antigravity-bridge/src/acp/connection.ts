@@ -16,10 +16,12 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { frameCarriesUsage } from "./events.js";
+import { buildPromptBlocks } from "./frame-pack.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
 import { mergeGateGroupIntoAcpHome } from "../approval-hook.js";
+import { stageLeanAgentInHome } from "../lean-agent.js";
 import { removeStagedAgyHome, stageAgyHome } from "./home.js";
 
 export interface AcpMcpServer {
@@ -51,6 +53,11 @@ export interface AcpConnectionOptions {
 	binArgs?: string[];
 	/** Native agy only: filter per-pid bridges out of inherited global MCP. */
 	isolateHome?: boolean | { geminiHome?: string; parentDir?: string };
+	/** Lean agent mode: stage this agent file into the isolated home and run
+	 *  agy with `--agent <name>`. Undefined = off (the default agent). The
+	 *  file must exist before spawn (an unknown --agent makes session/new
+	 *  hang), so it is staged here, never lazily. */
+	leanAgent?: { name: string; body: string };
 	extraEnv?: Record<string, string>;
 	log: (msg: string, data?: unknown) => void;
 	/** Verified `session/update` payloads (post-suppression). */
@@ -184,6 +191,12 @@ export class AcpConnection {
 	async start(): Promise<void> {
 		if (this.#child) return;
 		const args = [...(this.#opts.binArgs ?? [])];
+		// The lean agent file can only be staged into a home we own. Without
+		// isolation --agent would name a file that does not exist, and agy
+		// hangs session/new forever on an unknown agent (fail closed instead).
+		if (this.#opts.leanAgent && !this.#opts.isolateHome) {
+			throw new Error("lean agent mode requires an isolated home (isolateHome)");
+		}
 		if (this.#opts.isolateHome) {
 			this.#stagedHome = stageAgyHome(typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {});
 			// Deliver this session's approval gate group into the staged home:
@@ -196,6 +209,19 @@ export class AcpConnection {
 			} catch (err) {
 				this.#releaseHome();
 				throw err;
+			}
+			if (this.#opts.leanAgent) {
+				try {
+					stageLeanAgentInHome({
+						stagedHome: this.#stagedHome,
+						name: this.#opts.leanAgent.name,
+						body: this.#opts.leanAgent.body,
+						geminiHome: typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome.geminiHome : undefined,
+					});
+				} catch (err) {
+					this.#releaseHome();
+					throw err;
+				}
 			}
 			args.push("--gemini-dir", this.#stagedHome);
 		}
@@ -361,24 +387,9 @@ export class AcpConnection {
 		images: Array<{ data: string; mimeType: string }> = [],
 		contextBlock?: { uri: string; text: string },
 	): Promise<{ stopReason: string; usage?: AgyUsage }> {
-		// Block order: images, then the embedded-context resource (pi-side
-		// digest), then the text question last (it refers to everything before
-		// it). Shapes per the ACP v1 content-block schema; embeddedContext is
-		// advertised in promptCapabilities (verified run 5).
-		const blocks: Array<Record<string, unknown>> = [
-			...images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })),
-		];
-		if (contextBlock) {
-			blocks.push({
-				type: "resource",
-				resource: {
-					uri: contextBlock.uri,
-					mimeType: "text/markdown",
-					text: contextBlock.text,
-				},
-			});
-		}
-		blocks.push({ type: "text", text });
+		// Block order and the resource wrapper live in frame-pack so the byte
+		// budget measures exactly what goes on the wire.
+		const blocks = buildPromptBlocks(text, images, contextBlock);
 		const result = (await this.request("session/prompt", {
 			sessionId,
 			prompt: blocks,

@@ -11,8 +11,9 @@
 //   says "no writer observed", never "finished".
 // - Task-log tails are arbitrary process output and ride the wake at
 //   user-role authority: always wrapped in the shared untrusted banner.
-// - A watch that never saw any task log settles silently (spurious arming),
-//   so a foreground-shaped call can never produce a noise wake.
+// - A watch that never saw watchable work (no log, or logs already idle with
+//   a known liveness reading at poll 1) settles silently, so foreground-shaped
+//   calls and sync run_command logs can never produce a noise wake.
 
 import type { AgyTask } from "./tasks.js";
 import { UNTRUSTED_BANNER } from "@estebanforge/pi-ask-shared";
@@ -64,7 +65,7 @@ export function looksBackgroundNativeCall(args: Record<string, unknown>): boolea
 	return typeof v === "number" && Number.isFinite(v) && v > 0;
 }
 
-export type WatchOutcome = "settled" | "gaveup" | "spurious";
+export type WatchOutcome = "settled" | "gaveup";
 
 export interface WakeTaskView {
 	id: number;
@@ -72,7 +73,7 @@ export interface WakeTaskView {
 	tailText: string;
 }
 
-export function buildTaskWakeContent(tasks: WakeTaskView[], outcome: "settled" | "gaveup", elapsedS: number): string {
+export function buildTaskWakeContent(tasks: WakeTaskView[], outcome: WatchOutcome, elapsedS: number): string {
 	const header =
 		outcome === "settled"
 			? `Antigravity background task watcher: no writer observed on ${tasks.map((t) => `task-${t.id}`).join(", ")} for a while (watched ${elapsedS}s). This is a liveness reading, not a completion fact.`
@@ -99,6 +100,17 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 
 	const loop = async (): Promise<void> => {
 		const tracked = new Map<number, TrackedTask>();
+		// Poll-1 baseline: a log already idle finished while its turn still ran
+		// (sync run_command is forced to a positive WaitMsBeforeAsync), so it is
+		// not watchable background work. Skipped until its (bytes, modifiedMs)
+		// key changes; new activity drops the skip and fails toward waking.
+		// Without a liveness reading the same rule applies on (bytes, mtime)
+		// alone (issue #53): a finished log and a quiet-but-running log are
+		// indistinguishable there, so the baseline errs toward silence instead
+		// of the old 30s noise wake on lsof-outage/Windows hosts.
+		const baseline = new Map<number, string>();
+		const keyOf = (t: AgyTask): string => `${t.bytes}:${t.modifiedMs}`;
+		let firstPoll = true;
 		let everSeen = false;
 		while (!stopped) {
 			if (now() - startedAt >= capMs) {
@@ -112,7 +124,22 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 				opts.log?.("background-watch-scan-error", { conversationId: opts.conversationId, error: err instanceof Error ? err.message : String(err) }, "warn");
 				tasks = [];
 			}
-			const current = tasks.filter((t) => t.modifiedMs >= opts.turnStartMs);
+			if (firstPoll) {
+				for (const t of tasks) {
+					if (t.modifiedMs >= opts.turnStartMs && (!t.livenessKnown || !t.active)) baseline.set(t.id, keyOf(t));
+				}
+				firstPoll = false;
+			}
+			// Skip only logs the baseline proves quiet AND that never entered
+			// tracking: a baselined task that later reads known-active (lsof
+			// recovered mid-watch) must keep flowing, or a quiet runner that
+			// ends without a final write never wakes (peer review R1). Sticky
+			// once tracked: the skip is an entry gate, not a per-poll filter.
+			const current = tasks.filter(
+				(t) =>
+					t.modifiedMs >= opts.turnStartMs &&
+					(tracked.has(t.id) || baseline.get(t.id) !== keyOf(t) || (t.livenessKnown && t.active)),
+			);
 			if (current.length > 0) everSeen = true;
 			const seen = new Set<number>();
 			for (const t of current) {
@@ -129,11 +156,12 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 			}
 			if (!everSeen) {
 				if (now() - startedAt >= quietMs) {
-					// Spurious arm: the flagged call left no task log (foreground or
-					// instant completion). Record settlement so reload cannot re-arm it.
+					// Spurious arm: no watchable log (foreground-shaped call, or a sync
+					// command already finished at poll 1). Silent stop, no wake; the
+					// settled twin still lands so reload never re-arms this watch.
+					opts.onSettle?.({ outcome: "settled", taskIds: [] });
 					opts.log?.("background-watch-spurious", { conversationId: opts.conversationId }, "info");
 					stopped = true;
-					opts.onSettle?.({ outcome: "spurious", taskIds: [] });
 					return;
 				}
 			} else if (tracked.size > 0 && [...tracked.values()].every((t) => isSettled(t, now(), quietMs))) {
@@ -149,7 +177,7 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 	const isSettled = (t: TrackedTask, at: number, quiet: number): boolean =>
 		!t.task.active && at - t.unchangedSince >= quiet;
 
-	const finish = async (outcome: "settled" | "gaveup", tracked: Map<number, TrackedTask>): Promise<void> => {
+	const finish = async (outcome: WatchOutcome, tracked: Map<number, TrackedTask>): Promise<void> => {
 		stopped = true;
 		const views: WakeTaskView[] = [];
 		for (const t of tracked.values()) {
@@ -162,7 +190,9 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 			views.push({ id: t.task.id, logPath: t.task.logPath, tailText });
 		}
 		if (views.length === 0) {
-			opts.onSettle?.({ outcome: "spurious", taskIds: [] });
+			// Nothing wakeable left (vanished logs, empty tracking): persist the
+			// settled twin anyway so reload recovery never re-arms this watch.
+			opts.onSettle?.({ outcome, taskIds: [] });
 			return;
 		}
 		const elapsedS = Math.round((now() - startedAt) / 1000);
@@ -207,28 +237,39 @@ export interface RearmPlan {
 	armedAt: number;
 }
 
-/** Plans re-arm for the latest armed record per conversation whose settled
- *  twin never landed. Earlier armed records on the same conversation were
- *  superseded by a newer watch and must never resurrect old turns. */
-export function rearmPlansFromEntries(entries: BackgroundWatchEntryView[]): RearmPlan[] {
-	const latestArmed = new Map<string, RearmPlan>();
+/** Plans re-arm for armed records whose settled twin (same conversationId +
+ *  armedAt) never landed — module death between arm and settle (issue: pi
+ *  wipes extension module state on /new, /resume, /fork, /reload while the
+ *  agy-side task keeps running). Armed records past capMs cannot be a live
+ *  watch (every watch ends at the cap) and are returned as `expired` so the
+ *  caller can persist their settled twin instead of re-arming zombies
+ *  (issue #53: unpaired records from dead RPC hosts re-armed days later).
+ *  Wall-clock jumps can expire a live record; the cost is one missed
+ *  re-arm. Pure; exported for unit testing. */
+export function rearmPlansFromEntries(
+	entries: BackgroundWatchEntryView[],
+	opts?: { now?: number; capMs?: number },
+): { plans: RearmPlan[]; expired: RearmPlan[] } {
+	const now = opts?.now ?? Date.now();
+	const capMs = opts?.capMs ?? WATCH_CAP_MS;
+	const armed = new Map<string, RearmPlan>();
 	const settled = new Set<string>();
 	for (const entry of entries) {
 		if (entry.customType !== "agy-background-watch") continue;
 		const d = entry.data as Partial<BackgroundWatchEntry> | undefined;
 		if (!d || typeof d !== "object" || typeof d.conversationId !== "string") continue;
+		const key = `${d.conversationId}:${d.armedAt}`;
 		if (d.kind === "armed" && typeof d.armedAt === "number") {
-			const prev = latestArmed.get(d.conversationId);
-			if (!prev || d.armedAt >= prev.armedAt) {
-				latestArmed.set(d.conversationId, {
-					conversationId: d.conversationId,
-					turnStartMs: d.turnStartMs ?? 0,
-					armedAt: d.armedAt,
-				});
-			}
+			armed.set(key, { conversationId: d.conversationId, turnStartMs: d.turnStartMs ?? 0, armedAt: d.armedAt });
 		} else if (d.kind === "settled" && typeof d.armedAt === "number") {
-			settled.add(`${d.conversationId}:${d.armedAt}`);
+			settled.add(key);
 		}
 	}
-	return [...latestArmed.values()].filter((plan) => !settled.has(`${plan.conversationId}:${plan.armedAt}`));
+	const plans: RearmPlan[] = [];
+	const expired: RearmPlan[] = [];
+	for (const [key, plan] of armed.entries()) {
+		if (settled.has(key)) continue;
+		(now - plan.armedAt >= capMs ? expired : plans).push(plan);
+	}
+	return { plans, expired };
 }

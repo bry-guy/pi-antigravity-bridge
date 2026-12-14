@@ -18,9 +18,9 @@ function withoutAgyEnvs(run: () => void): void {
 	const keys = [
 		"AGY_ASK_TOOL",
 		"AGY_WEB_TOOLS",
+		"AGY_BACKGROUND_WATCH",
 		"AGY_DIGEST",
 		"AGY_SYSTEM_PROMPT",
-		"AGY_BACKGROUND_WATCH",
 		"AGY_SKIP_PERMISSIONS",
 		"AGY_READONLY",
 		"AGY_ACP_SESSION_RETRY",
@@ -154,25 +154,6 @@ test("config: systemPrompt defaults on and round-trips through load/save", () =>
 	}
 });
 
-test("config: backgroundWatch defaults off, round-trips through load/save, and honors AGY_BACKGROUND_WATCH", () => {
-	const p = tmpConfig();
-	try {
-		withoutAgyEnvs(() => {
-			assert.equal(loadConfig(p).backgroundWatch, false);
-			saveConfig({ backgroundWatch: true }, p);
-			assert.equal(loadConfig(p).backgroundWatch, true);
-			saveConfig({ mode: "plan" }, p);
-			assert.equal(loadConfig(p).backgroundWatch, true);
-			process.env.AGY_BACKGROUND_WATCH = "off";
-			assert.equal(loadConfig(p).backgroundWatch, false);
-			process.env.AGY_BACKGROUND_WATCH = "1";
-			assert.equal(loadConfig(p).backgroundWatch, true);
-		});
-	} finally {
-		fs.rmSync(path.dirname(p), { recursive: true, force: true });
-	}
-});
-
 // --- issue #23: config.json boolean keys accept the /agy vocabulary -------
 // The README and /agy speak on/off, so hand editors write "off"/"false" as
 // STRINGS. Any non-empty string is truthy, which silently enabled every
@@ -222,7 +203,6 @@ test("config: boolean junk falls back to the per-key default with a parse warnin
 				["webTools", "disabled", false],
 				["digest", "", true],
 				["systemPrompt", [], true],
-				["backgroundWatch", "maybe", false],
 			];
 			for (const [key, junk, expectedDefault] of cases) {
 				fs.writeFileSync(p, JSON.stringify({ [key]: junk }));
@@ -303,6 +283,53 @@ test("config: non-string enum values fall back instead of throwing (issue #23 re
 			assert.equal(c.engine, "acp");
 		});
 	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("config: backgroundWatch defaults on and round-trips through load/save (issue #53)", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			assert.equal(loadConfig(p).backgroundWatch, true);
+			saveConfig({ backgroundWatch: false }, p);
+			assert.equal(loadConfig(p).backgroundWatch, false);
+			saveConfig({ mode: "plan" }, p);
+			assert.equal(loadConfig(p).backgroundWatch, false);
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("config: AGY_BACKGROUND_WATCH env overrides the file in both directions (issue #53)", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_BACKGROUND_WATCH;
+	try {
+		saveConfig({ backgroundWatch: true }, p);
+		process.env.AGY_BACKGROUND_WATCH = "off";
+		assert.equal(loadConfig(p).backgroundWatch, false);
+		saveConfig({ backgroundWatch: false }, p);
+		process.env.AGY_BACKGROUND_WATCH = "on";
+		assert.equal(loadConfig(p).backgroundWatch, true);
+	} finally {
+		if (prev === undefined) delete process.env.AGY_BACKGROUND_WATCH;
+		else process.env.AGY_BACKGROUND_WATCH = prev;
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("config: junk AGY_BACKGROUND_WATCH warns and keeps the default (issue #53)", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_BACKGROUND_WATCH;
+	try {
+		process.env.AGY_BACKGROUND_WATCH = "banana";
+		const c = loadConfig(p);
+		assert.equal(c.backgroundWatch, true);
+		assert.ok(c.parseWarnings?.some((w) => w.includes("AGY_BACKGROUND_WATCH")));
+	} finally {
+		if (prev === undefined) delete process.env.AGY_BACKGROUND_WATCH;
+		else process.env.AGY_BACKGROUND_WATCH = prev;
 		fs.rmSync(path.dirname(p), { recursive: true, force: true });
 	}
 });
@@ -482,6 +509,12 @@ test("config: the startup warning message names the problem and the escape hatch
 	assert.match(msg, /\/agy doctor/);
 	assert.match(configWarningsMessage(["a", "b"]), /2 unparseable values/);
 	assert.match(configWarningsMessage(["a"]), /1 unparseable value(?!s)/);
+	assert.match(
+		configWarningsMessage(["acp.leanAgent is retired and ignored; set acp.leanAgentOptIn to enable lean (gray area under the Antigravity ToS, see the README)"]),
+		/1 retired config name ignored(?!.*unparseable)/,
+		"a retired-name pointer is not an unparseable fallback",
+	);
+	assert.match(configWarningsMessage(["a", "retired x is retired"]), /1 unparseable value.*1 retired config name/s);
 });
 
 test("config: saveConfig never persists the turnTimeoutMin placeholder", () => {

@@ -95,6 +95,8 @@ export interface RealmSession {
 	/** Mount an isolated MCP route on the realm listener (for example, a
 	 *  caller-scoped worker lane). Automatically removed when the session leaves. */
 	addExtraRoute(deps: McpBridgeDeps): ExtraRouteHandle | null;
+	/** Attribute a summarizer call (compaction, branch summary) to this session: pi mints a fresh routing id, but its AbortSignal reaches streamSimple unchanged. */
+	claim(signal: AbortSignal): void;
 	leave(): Promise<void>;
 }
 
@@ -120,6 +122,7 @@ class Realm implements BridgeRealm {
 	readonly [REALM_BRAND] = true;
 	#store: SessionStore | undefined;
 	readonly #members = new Set<Member>();
+	readonly #claims = new WeakMap<AbortSignal, Member>();
 	#starting: Promise<McpStartResult> | null = null;
 	#server: McpServerHandle | null = null;
 	#closing: Promise<void> = Promise.resolve();
@@ -130,7 +133,7 @@ class Realm implements BridgeRealm {
 	}
 
 	readonly streamSimple: BridgeStreamSimple = (model, context, options) => {
-		const member = this.#memberFor(options?.sessionId, context);
+		const member = this.#memberFor(options?.sessionId, options?.signal, context);
 		if (!member) return refusedStream(model, "Antigravity bridge: no live session in this process");
 		return member.port.streamSimple(model, context, options);
 	};
@@ -154,6 +157,9 @@ class Realm implements BridgeRealm {
 					},
 				};
 			},
+			claim: (signal) => {
+				this.#claims.set(signal, member);
+			},
 			leave: async () => {
 				if (left) return;
 				left = true;
@@ -171,7 +177,7 @@ class Realm implements BridgeRealm {
 		await this.#teardown();
 	}
 
-	#memberFor(sessionId: string | undefined, context?: TranscriptContext): Member | undefined {
+	#memberFor(sessionId: string | undefined, signal?: AbortSignal, context?: TranscriptContext): Member | undefined {
 		const members = [...this.#members];
 		if (sessionId) {
 			// Prefer newest member when a reload temporarily overlaps two sessions with the same id.
@@ -182,7 +188,17 @@ class Realm implements BridgeRealm {
 				const id = members[i].port.sessionId();
 				if (id !== undefined && sessionId.startsWith(`${id}:`)) return members[i];
 			}
+			// pi's summarizers mint a synthetic routing id that matches no member; the
+			// claimed AbortSignal is the only identity that survives into those calls.
+			if (signal) {
+				const claimed = this.#claims.get(signal);
+				if (claimed && this.#members.has(claimed)) return claimed;
+			}
 			return members.length === 1 ? members[0] : undefined;
+		}
+		if (signal) {
+			const claimed = this.#claims.get(signal);
+			if (claimed && this.#members.has(claimed)) return claimed;
 		}
 		if (members.length === 1) return members[0];
 		if (members.length > 1 && context) {
