@@ -122,6 +122,7 @@ import {
 	CALL_TOOL_NAME,
 	TOOL_INFO_TOOL_NAME,
 	bridgeCallToolDef,
+	serializeToolSchema,
 	bridgeToolInfoDef,
 	bridgeCatalogSplit,
 	bridgedPiTools,
