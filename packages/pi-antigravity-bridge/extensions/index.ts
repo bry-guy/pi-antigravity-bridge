@@ -47,6 +47,7 @@ import {
 	defaultEscalateAfterMs,
 	formatEscalatedAck,
 	hasCallerScopedTools,
+	isAllowedCallerScopedPermission,
 	answerPoll,
 	rotateSessionOnCompaction,
 	sessionKey,
@@ -782,13 +783,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		permissionPolicy: () => "deny",
 		gateActive: () => true,
 		onPermissionRequest: async (req) => {
-			const tc = req.toolCall as { name?: string; title?: string } | undefined;
-			const tcName = tc?.name ?? "";
-			const title = tc?.title ?? "";
-			const allowed = activeWorkerTools.some(
-				(t) => tcName === `mcp_pi-bridge_${t.name}` || title === `Run mcp_pi-bridge_${t.name}`,
-			);
-			if (!allowed) return undefined;
+			if (!isAllowedCallerScopedPermission(req.toolCall, activeWorkerTools)) return undefined;
 			const allowOpt = req.options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));
 			return allowOpt?.optionId;
 		},

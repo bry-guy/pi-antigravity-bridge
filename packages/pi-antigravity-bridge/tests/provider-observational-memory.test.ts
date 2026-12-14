@@ -28,6 +28,7 @@ import {
 	ToolRoundTrips,
 	createStreamSimple,
 	hasCallerScopedTools,
+	isAllowedCallerScopedPermission,
 	isObservationalMemoryContext,
 	_resetObservationalMemoryWarnedForTesting,
 } from "../src/provider.js";
@@ -422,5 +423,33 @@ describe("Observational Memory short-circuit guard", () => {
 		const textBlock = turn2Result.content.find((b) => b.type === "text") as { text: string } | undefined;
 		assert.equal(textBlock?.text, "Done recording observations.");
 		assert.equal(workerRequests.length, 1, "Continuation must re-enter the parked worker handle, not spawn a new turn");
+	});
+
+	it("allows native agy 1.5.30 'MCP Tool <name>' permission requests while denying native tools", () => {
+		const tools = [{ name: "record_observations" }, { name: "record_reflections" }];
+		assert.equal(
+			isAllowedCallerScopedPermission({ kind: "execute", title: "MCP Tool record_observations" }, tools),
+			true,
+		);
+		assert.equal(
+			isAllowedCallerScopedPermission({ name: "mcp_pi-bridge_record_reflections" }, tools),
+			true,
+		);
+		assert.equal(
+			isAllowedCallerScopedPermission({ title: "Run mcp_pi-bridge_record_observations" }, tools),
+			true,
+		);
+		assert.equal(
+			isAllowedCallerScopedPermission({ _meta: { mcp: { server: "pi-bridge", tool: "record_observations" } } }, tools),
+			true,
+		);
+		assert.equal(
+			isAllowedCallerScopedPermission({ kind: "execute", title: "MCP Tool drop_observations" }, tools),
+			false,
+		);
+		assert.equal(
+			isAllowedCallerScopedPermission({ kind: "execute", name: "run_command", title: "Run ls" }, tools),
+			false,
+		);
 	});
 });

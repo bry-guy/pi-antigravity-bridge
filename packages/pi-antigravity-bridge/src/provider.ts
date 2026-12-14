@@ -86,6 +86,33 @@ export function hasCallerScopedTools(
 	return currentTools.some((t) => OM_WORKER_TOOL_NAMES.has(t.name));
 }
 
+/** Match an ACP permission request against the active caller-scoped MCP tool
+ *  list. Native agy 1.5.30+ titles MCP prompts as `"MCP Tool <name>"` while
+ *  older builds prefix `"mcp_pi-bridge_<name>"` / `"Run mcp_pi-bridge_<name>"`.
+ *  Native workspace/shell tools remain denied fail-closed. */
+export function isAllowedCallerScopedPermission(
+	toolCall: unknown,
+	allowedTools: readonly { name: string }[],
+): boolean {
+	if (!toolCall || typeof toolCall !== "object") return false;
+	const tc = toolCall as {
+		name?: unknown;
+		title?: unknown;
+		_meta?: { mcp?: { server?: unknown; tool?: unknown } };
+	};
+	const tcName = typeof tc.name === "string" ? tc.name : "";
+	const title = typeof tc.title === "string" ? tc.title : "";
+	const metaServer = typeof tc._meta?.mcp?.server === "string" ? tc._meta.mcp.server : "";
+	const metaTool = typeof tc._meta?.mcp?.tool === "string" ? tc._meta.mcp.tool : "";
+	return allowedTools.some(
+		(t) =>
+			tcName === `mcp_pi-bridge_${t.name}` ||
+			title === `Run mcp_pi-bridge_${t.name}` ||
+			title === `MCP Tool ${t.name}` ||
+			(metaServer === "pi-bridge" && metaTool === t.name),
+	);
+}
+
 /** Track whether we have warned about observational-memory tool mismatch in this process. */
 let warnedObservationalMemoryMismatch = false;
 
