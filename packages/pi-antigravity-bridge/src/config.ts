@@ -267,7 +267,7 @@ const DEFAULTS: AgyConfig = {
 	defaultThinking: "medium",
 	askTool: true,
 	webTools: false,
-	backgroundWatch: true,
+	backgroundWatch: false,
 	bridgeTools: "all",
 	digest: true,
 	systemPrompt: true,

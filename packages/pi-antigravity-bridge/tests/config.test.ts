@@ -287,14 +287,16 @@ test("config: non-string enum values fall back instead of throwing (issue #23 re
 	}
 });
 
-test("config: backgroundWatch defaults on and round-trips through load/save (issue #53)", () => {
+test("config: backgroundWatch defaults off and round-trips through load/save (issue #53)", () => {
 	const p = tmpConfig();
 	try {
 		withoutAgyEnvs(() => {
+			assert.equal(loadConfig(p).backgroundWatch, false);
+			saveConfig({ backgroundWatch: true }, p);
+			assert.equal(loadConfig(p).backgroundWatch, true);
+			saveConfig({ mode: "plan" }, p);
 			assert.equal(loadConfig(p).backgroundWatch, true);
 			saveConfig({ backgroundWatch: false }, p);
-			assert.equal(loadConfig(p).backgroundWatch, false);
-			saveConfig({ mode: "plan" }, p);
 			assert.equal(loadConfig(p).backgroundWatch, false);
 		});
 	} finally {
@@ -325,7 +327,7 @@ test("config: junk AGY_BACKGROUND_WATCH warns and keeps the default (issue #53)"
 	try {
 		process.env.AGY_BACKGROUND_WATCH = "banana";
 		const c = loadConfig(p);
-		assert.equal(c.backgroundWatch, true);
+		assert.equal(c.backgroundWatch, false);
 		assert.ok(c.parseWarnings?.some((w) => w.includes("AGY_BACKGROUND_WATCH")));
 	} finally {
 		if (prev === undefined) delete process.env.AGY_BACKGROUND_WATCH;
