@@ -1,6 +1,5 @@
 // Gate B stopgap: synthesize AgyUsage for ACP turns until Google ships a
-// real token-usage layer in agy_acp_server. Counting mechanism copied from
-// the pi-token-speed extension (npm:pi-token-speed, src/engine.ts): a
+// real token-usage layer in agy_acp_server. Counting mechanism: a
 // word/punctuation regex, 1 match = 1 token. The numbers are client-side
 // ESTIMATES, never provider data: the connection's usageSeen latch (Gate B
 // watch) keeps synthesis off the day real usage appears in any frame, so
@@ -11,7 +10,7 @@ import type { AgyUsage } from "../driver-types.js";
 
 const TOKEN_REGEX = /\w+|[^\s\w]/g;
 
-/** Word-boundary token estimate (pi-token-speed's estimateTokens). */
+/** Word-boundary token estimate. */
 export function estimateTokens(text: string): number {
 	if (!text) return 0;
 	const matches = text.match(TOKEN_REGEX);
@@ -26,9 +25,8 @@ export interface UsageEstimateInput {
 	inputTokens?: number;
 	/** ACP embeddedContext resource text (G1 digest): also reaches the model. */
 	contextText?: string;
-	/** Per-delta token sums (mode "estimate"). Summing per delta, like
-	 *  pi-token-speed's recordDelta, avoids word-merge artifacts when a
-	 *  chunk boundary splits a word. */
+	/** Per-delta token sums (mode "estimate"). Summing per delta avoids
+	 *  word-merge artifacts when a chunk boundary splits a word. */
 	textTokens: number;
 	thoughtTokens: number;
 	/** Streamed delta counts (mode "direct": 1 token per delta). */
