@@ -208,6 +208,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		if (level !== "warn") return;
 		if (event.startsWith("abort:") || event === "connection-exited") return;
 		const d = (data ?? {}) as Record<string, unknown>;
+		if (event === "turn-end" && d.aborted === true) return;
+		if (event === "start-failed" && String(d.error ?? d.reason ?? "") === "aborted before start") return;
 		let text: string;
 		if (event === "round-trip-fail") {
 			text = `Bridge tool call failed: ${String(d.name ?? "tool")} (${String(d.reason ?? "unknown")})`;
