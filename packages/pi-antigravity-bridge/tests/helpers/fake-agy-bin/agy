@@ -4,6 +4,30 @@
 # simulating a pipe boundary landing mid-line.
 read -r _line
 case "$_line" in
+  *QUEUE-SLOW*)
+    # Two queued turns on one process: turn 1 waits long enough for a queued
+    # turn to abort while waiting, then reads turn 2 (the aborted turn must
+    # never be written).
+    printf '%s\n' '{"event":"init","init":{"conversation_id":"conv-queue"}}'
+    sleep 0.3
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"A-DONE"}}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"A-DONE","conversation_id":"conv-queue"}}'
+    read -r _line2
+    printf '%s\n' '{"event":"init","init":{"conversation_id":"conv-queue"}}'
+    sleep 0.05
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"C-DONE"}}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"C-DONE","conversation_id":"conv-queue"}}'
+    sleep 0.1
+    exit 0
+    ;;
+  *QUEUE-FAST*)
+    printf '%s\n' '{"event":"init","init":{"conversation_id":"conv-queue"}}'
+    sleep 0.05
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"C-DONE"}}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"C-DONE","conversation_id":"conv-queue"}}'
+    sleep 0.1
+    exit 0
+    ;;
   *SILENT-DROP*)
     # Issue #2 signature: agy accepts the line, commits NOTHING (no
     # agent_response step), and reports SUCCESS with empty response and
@@ -55,6 +79,22 @@ case "$_line" in
     printf '%s\n' '{"event":"init","init":{"conversation_id":"conv-overflow"}}'
     node -e 'process.stdout.write("x".repeat(34*1024*1024), () => process.exit(0))'
     sleep 30
+    exit 0
+    ;;
+  *NOTIF-STRETCH*)
+    printf '%s\n' '{"event":"init","init":{"conversation_id":"conv-notif"}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sleep 1","NotificationTimeoutSeconds":2}}}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","response_text":"background"}}'
+    sleep 0.6
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"NOTIF-DONE"}}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"NOTIF-DONE","conversation_id":"conv-notif"}}'
+    exit 0
+    ;;
+  *NOTIF-MCP*)
+    printf '%s\n' '{"event":"init","init":{"conversation_id":"conv-notif-mcp"}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"pi-bridge","ToolName":"bash","NotificationTimeoutSeconds":2}}}}'
+    sleep 0.6
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"SHOULD-HAVE-STALLED","conversation_id":"conv-notif-mcp"}}'
     exit 0
     ;;
   *NOISE-GLUE*)

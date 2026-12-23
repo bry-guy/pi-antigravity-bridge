@@ -25,6 +25,7 @@ import type { Api, Model, ThinkingLevel, ThinkingLevelMap } from "@earendil-work
 
 import { bridgeDir } from "./config.js";
 import { agySpawnDetached, killAgyTree } from "./agy-spawn.js";
+import { withLoopbackNoProxy } from "./proxy-env.js";
 
 const DISCOVERY_TIMEOUT_MS = 8_000;
 
@@ -148,6 +149,7 @@ export async function spawnAgyRaw(
 				detached: agySpawnDetached,
 				// win32: prevent conhost flash in console-less hosts (issue #42, @JsonSong89).
 				windowsHide: true,
+				env: withLoopbackNoProxy(process.env),
 			});
 			proc.stdout?.setEncoding("utf8");
 			let out = "";
@@ -395,14 +397,20 @@ export function toPiModel(entry: AgyModelEntry, input: Array<"text" | "image"> =
 /** Fallback catalog used when `agy models` fails at load (binary missing,
  *  auth not yet done, network stall). Keeps the picker populated so the user
  *  can still select a model and get a clear runtime error instead of an empty
- *  list. Update these when agy ships new Gemini versions. */
+ *  list. Update these when agy ships new Gemini versions; tiers last synced
+ *  against the agy 1.6.1 catalog 2026-12-20 (helium replaced hydrogen as the
+ *  current fast line; hydrogen remains in the catalog). */
 export const FALLBACK_MODELS: AgyModelEntry[] = [
 	// First entry = offline picker default; keep it aligned with the configured
 	// AskAntigravity default (config.ts) so the default stays resolvable when
 	// `agy models` fails.
-	{ full: "gemini-4-hydrogen", id: "gemini-4-hydrogen", efforts: ["low", "medium", "high"] },
-	{ full: "gemini-3.8-flash", id: "gemini-3-8-flash", efforts: ["low", "medium", "high"] },
-	{ full: "gemini-3.1-pro", id: "gemini-3-1-pro", efforts: ["low", "high"] },
+	{ full: "gemini-helium", id: "gemini-helium", efforts: ["low", "medium", "high", "xhigh"] },
+	{ full: "gemini-4-hydrogen", id: "gemini-4-hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+	{ full: "gemini-4-neon", id: "gemini-4-neon", efforts: ["low", "medium", "high", "xhigh"] },
+	{ full: "gemini-4-carbon", id: "gemini-4-carbon", efforts: ["low", "medium", "high"] },
+	{ full: "gemini-pro-orchestrator-neon", id: "gemini-pro-orchestrator-neon" },
+	{ full: "gemini-pro-orchestrator", id: "gemini-pro-orchestrator" },
+	{ full: "claude-opus-5-5", id: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
 	{ full: "claude-sonnet-5-5", id: "claude-sonnet-5-5", efforts: ["low", "medium", "high"] },
 ];
 

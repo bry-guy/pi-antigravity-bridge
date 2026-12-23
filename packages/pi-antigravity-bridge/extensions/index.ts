@@ -20,6 +20,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { getCurrentTools, type Tool as PiTool } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -30,6 +31,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { DIALOG_OPTIONS, DialogMenu, dialogBlocked, type DialogRow } from "@estebanforge/pi-tui-dialogs";
+import { warnToastText } from "../src/warn-toast.js";
 import {
 	entriesFromRaw,
 	FALLBACK_MODELS,
@@ -37,7 +39,7 @@ import {
 	toPiModel,
 	type AgyModelEntry,
 } from "../src/models.js";
-import type { SessionStore } from "../src/sessions.js";
+import { canForkSession, planForkRecord, type SessionStore } from "../src/sessions.js";
 import {
 	APPROVAL_PARK_MS,
 	POLL_TOOL_NAME,
@@ -49,21 +51,34 @@ import {
 	hasCallerScopedTools,
 	isAllowedCallerScopedPermission,
 	answerPoll,
+	boundaryFingerprint,
 	rotateSessionOnCompaction,
 	sessionKey,
 	type NativeDisplayEvent,
 } from "../src/provider.js";
+import { SessionReplayImporter } from "../src/session-import.js";
+import { answerElicitationForm, type ElicitationUi } from "../src/elicitation-ui.js";
 import { handoffToast } from "../src/handoff-toast.js";
 import { hasAntigravityAuthMetadata } from "../src/auth-state.js";
 import { collectNativeFileOps } from "../src/native-fileops.js";
-import { preemptParkedTurnForCompaction } from "../src/compaction-preempt.js";
+import {
+	FAIL_REASON_AGENT_END,
+	isRoutinePreemptError,
+	preemptParkedTurnForCompaction,
+	preemptParkedTurnOnAgentEnd,
+} from "../src/compaction-preempt.js";
 import { PollRunFolder, type PollRunData } from "../src/poll-fold.js";
 import {
+	DEDICATED_GATE_TOOL_NAMES,
+	GATE_TOOL_KINDS,
+	createDedicatedGateTool,
 	createShadowTool,
+	findToolCollisions,
 	stripMarkerFields,
 	bashSettingsOptions,
 	type AnyToolDefinition,
 	type GatePolicy,
+	type GateToolKind,
 } from "../src/approval-gate.js";
 import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval-detect.js";
 import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.js";
@@ -121,6 +136,8 @@ import { mapAgyToolToNative } from "../src/native-tools.js";
 import {
 	CALL_TOOL_NAME,
 	TOOL_INFO_TOOL_NAME,
+	type McpToolDef,
+	READ_ONLY_ANNOTATIONS,
 	bridgeCallToolDef,
 	serializeToolSchema,
 	bridgeToolInfoDef,
@@ -197,33 +214,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Warn tier = user-facing: the default file log keeps ONLY errors (zero
 	// routine disk traffic), so a warn that never reaches the UI is lost.
 	// Every warn toasts here instead; AGY_DEBUG=1 restores the full file
-	// trail. Silent exceptions: deliberate aborts (pi already shows
-	// "Operation aborted") and connection exits (the turn's own error block
-	// carries real crashes). call-tool-fail needs no exclusion here: its tier
-	// is debug or error, never warn. No UI (headless): warn text falls back
-	// to stderr.
+	// trail. Event classification and the silent set live in warnToastText.
+	// No UI (headless): warn text falls back to stderr.
 	const rawFileLog = fileLog.log.bind(fileLog);
 	fileLog.log = (event, data, level) => {
 		rawFileLog(event, data, level);
 		if (level !== "warn") return;
-		if (event.startsWith("abort:") || event === "connection-exited") return;
 		const d = (data ?? {}) as Record<string, unknown>;
-		if (event === "turn-end" && d.aborted === true) return;
 		if (event === "start-failed" && String(d.error ?? d.reason ?? "") === "aborted before start") return;
-		let text: string;
-		if (event === "round-trip-fail") {
-			text = `Bridge tool call failed: ${String(d.name ?? "tool")} (${String(d.reason ?? "unknown")})`;
-		} else if (event.startsWith("stall:")) {
-			text = "Antigravity stalled with no output; the turn was stopped";
-		} else if (event.startsWith("timeout:")) {
-			text = "Antigravity turn timed out";
-		} else if (event.startsWith("exit:") && event !== "exit:0") {
-			text = "Antigravity process exited unexpectedly";
-		} else if (event === "turn-error") {
-			text = `Antigravity turn issue: ${String(d.reason ?? "unknown")}`;
-		} else {
-			text = `Antigravity warning: ${event}`;
-		}
+		const text = warnToastText(event, data);
+		if (text === null) return;
 		if (activeUi) activeUi.notify(text, "warning");
 		else console.error(`[antigravity-bridge] ${text}`);
 	};
@@ -255,6 +255,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Set while a required approval gate is not staged; provider turns are
 	// refused until the shadows are registered (fail closed).
 	let gateUnavailable: string | undefined;
+	// Track shadow names registered by this extension instance so /new, /resume,
+	// and /fork re-running session_start do not flag our own tools as collisions.
+	const registeredShadowTools = new Set<string>();
 	let managedAcpCleanupRan = false;
 	let legacyConfigCleanupRan = false;
 	let digestMigrationRan = false;
@@ -420,6 +423,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				return idx >= 0 ? (req.options[idx]?.optionId ?? undefined) : undefined;
 			});
 		},
+		elicitationEnabled: () => loadConfig().acp.elicitation,
+		onElicitationRequest: async (req, signal) => {
+			if (!loadConfig().acp.elicitation) return { action: "cancel" };
+			const ui = activeUi;
+			if (!ui) return { action: "cancel" };
+			const lockedUi: ElicitationUi = {
+				select: (title, options, opts) => withDialogLock(() => ui.select(title, options, opts)),
+				input: (title, placeholder, opts) => withDialogLock(() => ui.input(title, placeholder, opts)),
+				notify: (message, type) => ui.notify(message, type),
+			};
+			return await answerElicitationForm(req, lockedUi, signal);
+		},
 		log: acpLog,
 		mcpServers: () => {
 			const handle = mcpHandle;
@@ -453,9 +468,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				d,
 				level ?? (s === "round-trip-fail" ? "warn" : "debug"),
 			),
-		// Delegation tools hold the sync window 120s (issue #6); config adds
-		// extra long-running names, re-read per call so edits apply live.
-		{ escalateAfterMs: (name) => defaultEscalateAfterMs(name, loadConfig().escalateLongTools) },
+		// Delegation tools hold the sync window for `escalateLongToolsMs`
+		// (default 120s, issue #6); config adds extra long-running names,
+		// re-read per call so edits apply live.
+		{
+			escalateAfterMs: (name) => {
+				const cfg = loadConfig();
+				return defaultEscalateAfterMs(name, cfg.escalateLongTools, cfg.escalateLongToolsMs);
+			},
+			escalatedTimeoutMs: () => loadConfig().escalatedTimeoutMs,
+		},
 	);
 	const replay = new WrapperReplay();
 	// Subagent roster: folded from every driver activity (both engines) via
@@ -565,7 +587,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// Error text can embed the child's stderr tail; cap it in line with
 			// the ACP driver's 200-char stderr slices.
 			{ status: outcome.status, error: outcome.error?.slice(0, 500), aborted: outcome.aborted },
-			outcome.status === "OK" ? "info" : "warn",
+			outcome.status === "OK" || isRoutinePreemptError(outcome.error) ? "info" : "warn",
 		);
 		roundTrips.failAll(FAIL_REASON_TURN_END);
 		// Closes a poll run that no display event flushed.
@@ -580,15 +602,31 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	};
 	streamDriver.onTurnEnd = onTurnEnd;
 	acpDriver.onTurnEnd = onTurnEnd;
-	// Pi's normal footer receives the incremental usage above. Mark the
-	// numbers as estimates in the status area too; ACP currently drops the
-	// SDK's exact usage metadata before it reaches the client.
+	// If Pi's agent loop exits while agy is still parked on a Pi tool (e.g.
+	// `terminate: true` ended the turn without a follow-up streamSimple()),
+	// drop the pending park without tombstones and close the agy turn so it
+	// does not escalate into zombie bridge_poll_result loops.
+	pi.on("agent_end", () => {
+		void preemptParkedTurnOnAgentEnd(activeDriver(), roundTrips, {
+			log: (msg, data, level) => fileLog.log(msg, data, level ?? "info"),
+		});
+	});
+	// Pi's normal footer receives the incremental usage above. Mirror it in
+	// the status area: exact PromptResponse.usage (with cacheRead) arrives
+	// only at message_end, mid-turn updates carry synthetic estimates.
 	if (engine === "acp") {
+		type AcpUsageCounts = Pick<Usage, "input" | "output" | "cacheRead">;
+		type UsagePhase = "update" | "end";
 		let lastUsageStatus = "";
-		// Per-session usage accumulator. Replace-per-message, never sum-per-event:
+		// Per-run usage accumulator (agent_end clears). Replace-per-message, never sum-per-event:
 		// message_update refires with growing totals while an assistant message
-		// streams, so adding on every event would double-count.
-		const usageByMessage = new Map<number, { input: number; output: number; cacheRead: number }>();
+		// streams, so adding on every event would double-count. Exact
+		// PromptResponse.usage (with cachedReadTokens -> cacheRead) only arrives
+		// at message_end, where a completed prompt supersedes any synthetic/empty
+		// mid-turn toolUse entries from the same prompt without touching earlier
+		// completed prompts in the same agent run.
+		const usageByMessage = new Map<number, AcpUsageCounts>();
+		const pendingMidTurnTimestamps = new Set<number>();
 		let usageTurnStart = { calls: 0, input: 0, output: 0, cacheRead: 0 };
 		const usageSums = () => {
 			let input = 0;
@@ -601,23 +639,52 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			}
 			return { input, output, cacheRead, calls: usageByMessage.size };
 		};
-		pi.on("agent_start", () => {
-			usageTurnStart = usageSums();
-		});
-		pi.on("message_update", (event, ctx) => {
-			if (!ctx.hasUI || event.message.role !== "assistant" || event.message.provider !== "antigravity" || loadConfig().acp.usageEstimate === "off") return;
-			const { input, output, cacheRead } = event.message.usage;
+		const recordAssistantUsage = (
+			message: AssistantMessage,
+			ctx: { hasUI: boolean; ui: ExtensionUIContext },
+			phase: UsagePhase,
+		) => {
+			if (!ctx.hasUI || message.provider !== "antigravity" || loadConfig().acp.usageEstimate === "off") return;
+			const { input, output, cacheRead } = message.usage;
+			const ts = message.timestamp;
+			const isCompletedPrompt = phase === "end" && message.stopReason !== "toolUse";
+			if (isCompletedPrompt) {
+				if (cacheRead > 0) {
+					// Exact PromptResponse.usage covers the entire ACP prompt; drop any
+					// earlier synthetic/empty mid-turn toolUse entries from this prompt
+					// so they don't dilute cachePct or double-count calls.
+					for (const prevTs of pendingMidTurnTimestamps) {
+						if (prevTs !== ts && (usageByMessage.get(prevTs)?.cacheRead ?? 0) === 0) {
+							usageByMessage.delete(prevTs);
+						}
+					}
+				}
+				// End of this prompt: never let a later queued prompt erase this one.
+				pendingMidTurnTimestamps.clear();
+			} else {
+				pendingMidTurnTimestamps.add(ts);
+			}
 			// AssistantMessage carries no id; the request-start timestamp is the
 			// per-inference key and is stable across streaming updates.
-			usageByMessage.set(event.message.timestamp, { input, output, cacheRead });
+			usageByMessage.set(ts, { input, output, cacheRead });
 			const sums = usageSums();
 			const cacheBase = sums.input + sums.cacheRead;
-			const cachePct = cacheBase > 0 ? Math.round((sums.cacheRead / cacheBase) * 100) : 0;
-			const status = ctx.ui.theme.fg("dim", `ACP ≈ ${input} in / ${output} out · cache ${cachePct}% · ${sums.calls} calls`);
+			const cacheLabel = sums.cacheRead > 0 && cacheBase > 0 ? `${Math.round((sums.cacheRead / cacheBase) * 100)}%` : "—";
+			const status = ctx.ui.theme.fg("dim", `ACP ≈ ${input} in / ${output} out · cache ${cacheLabel} · ${sums.calls} calls`);
 			if (status !== lastUsageStatus) {
 				lastUsageStatus = status;
 				ctx.ui.setStatus("agy-usage", status);
 			}
+		};
+		pi.on("agent_start", () => {
+			pendingMidTurnTimestamps.clear();
+			usageTurnStart = { calls: 0, input: 0, output: 0, cacheRead: 0 };
+		});
+		pi.on("message_update", (event, ctx) => {
+			if (event.message.role === "assistant") recordAssistantUsage(event.message, ctx, "update");
+		});
+		pi.on("message_end", (event, ctx) => {
+			if (event.message.role === "assistant") recordAssistantUsage(event.message, ctx, "end");
 		});
 		const clearUsageStatus = (_event: unknown, ctx: { hasUI: boolean; ui: ExtensionUIContext }) => {
 			const sums = usageSums();
@@ -637,6 +704,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pi.on("agent_end", (event, ctx) => {
 			clearUsageStatus(event, ctx);
 			usageByMessage.clear();
+			pendingMidTurnTimestamps.clear();
 			pendingNativeTools = 0;
 			closePollRun();
 			if (ctx.hasUI) ctx.ui.setStatus("agy-native", undefined);
@@ -705,6 +773,32 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// a settled twin re-arm; the settled record prevents any double wake.
 	pi.on("session_start", (event, ctx) => {
 		try {
+			const sm = ctx.sessionManager as {
+				getSessionId?: () => string;
+				getSessionFile?: () => string | undefined;
+				getBranch?: () => unknown[];
+			};
+			if (event.reason !== "fork") {
+				const sessionFile = sm.getSessionFile?.();
+				if (sessionFile) realm.clearForkFor(sessionFile);
+			} else if (event.previousSessionFile) {
+				const entryCount = sm.getBranch ? sm.getBranch().length : ctx.sessionManager.getEntries().length;
+				const { record, miss } = realm.consumeFork(event.previousSessionFile, entryCount);
+				if (record) {
+					const sid = sm.getSessionId?.();
+					const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, engine, leanAgent);
+					store.set(key, record);
+					fileLog.log("session-fork-bound", { key, conversationId: record.conversationId, entryCount }, "info");
+				} else if (miss) {
+					fileLog.log("session-fork-miss", { reason: miss, entryCount }, "warn");
+				}
+			}
+		} catch (err) {
+			fileLog.log("session-fork-bind-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+		}
+	});
+	pi.on("session_start", (event, ctx) => {
+		try {
 			const records: Array<{ customType: string; data: unknown }> = [];
 			for (const e of ctx.sessionManager.getEntries()) {
 				if ("customType" in e && e.customType === "agy-background-watch") {
@@ -757,8 +851,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			fileLog.log("native-fileops-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
 		try {
-			// A parked turn can only be unparked by the continuation the
-			// summarizer itself blocks, so close it before the summary runs (#33).
+			// A parked turn (escalated included) can only be unparked by the
+			// continuation the summarizer blocks, so close it before the summary runs (#33).
 			const preempted = await preemptParkedTurnForCompaction(activeDriver(), roundTrips, {
 				log: (msg, data, level) => fileLog.log(msg, data, level ?? "info"),
 			});
@@ -778,6 +872,57 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	});
 	pi.on("session_before_tree", (event) => {
 		realmSession?.claim(event.signal);
+	});
+	pi.on("session_before_fork", async (event, ctx) => {
+		const sm = ctx.sessionManager as {
+			getSessionId?: () => string;
+			getSessionFile?: () => string | undefined;
+			getLeafId?: () => string | null;
+			getBranch?: () => unknown[];
+		};
+		const sessionFile = sm.getSessionFile?.();
+		try {
+			if (engine !== "acp" || !sessionFile || event.position !== "at") {
+				if (sessionFile) realm.clearForkFor(sessionFile);
+				return;
+			}
+			if (sm.getLeafId?.() !== event.entryId) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			const sid = sm.getSessionId?.();
+			const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, engine, leanAgent);
+			const parent = store.get(key);
+			const guards = {
+				compactionPending: pendingCompactionHandoff.has(key),
+				roundTripBusy: roundTrips.pendingIds.length > 0,
+			};
+			if (!canForkSession(parent, guards)) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			const forkedId = await acpDriver.fork(parent.conversationId);
+			if (!forkedId) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			// Re-check after the await in case parent state mutated during the RPC.
+			const record = planForkRecord(parent, forkedId, guards);
+			if (!record) {
+				realm.clearForkFor(sessionFile);
+				return;
+			}
+			const entryCount = sm.getBranch ? sm.getBranch().length : ctx.sessionManager.getEntries().length;
+			realm.stashFork(sessionFile, entryCount, record);
+			fileLog.log(
+				"session-fork-stashed",
+				{ key, parentConversationId: parent.conversationId, forkedConversationId: forkedId, entryCount },
+				"info",
+			);
+		} catch (err) {
+			if (sessionFile) realm.clearForkFor(sessionFile);
+			fileLog.log("session-fork-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+		}
 	});
 	pi.on("session_compact", (_event, ctx) => {
 		try {
@@ -961,7 +1106,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		engine,
 		leanAgent,
 		getMcpPort: () => mcpHandle?.port ?? null,
-	streamIsolated: streamHome.isolated,
+		getGateUnavailable: () => gateUnavailable,
+		streamIsolated: streamHome.isolated,
 		bridgeTools: getBridgeTools,
 		hiddenBridgeTools,
 		fileLog,
@@ -981,7 +1127,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Note: the active flag below is set regardless of askTool, so
 	// pi-ask-antigravity keeps deferring even then: off means NO delegation
 	// tool from either package, not a fallback to pi-ask-antigravity.
-	if (loadConfig().askTool) await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog));
+	if (loadConfig().askTool) {
+		await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog), () => gateUnavailable);
+	}
 	// Web tools are opt-in (config.webTools, default off): Antigravity sessions
 	// already have native web tools; these serve NON-Antigravity providers.
 	if (loadConfig().webTools) registerWebTools(pi, { log: fileLog.log.bind(fileLog) });
@@ -1206,7 +1354,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			const detail = (d as { msg?: string } | undefined)?.msg ?? "";
 			const routineAbort =
 				s === "call-tool-fail" &&
-				(detail.includes(FAIL_REASON_TURN_END) || detail.includes(FAIL_REASON_SHUTDOWN));
+				(detail.includes(FAIL_REASON_TURN_END) ||
+					detail.includes(FAIL_REASON_SHUTDOWN) ||
+					detail.includes(FAIL_REASON_AGENT_END));
 			const level = !failures.has(s)
 				? s === "call-tool" || s === "call-tool-ok"
 					? "info"
@@ -1250,7 +1400,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			const authorized = getBridgeTools();
 			const extras = resolveDirectToolExtras(engine, leanAgent);
 			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode, lean: leanAgent, extras });
-			const tools = [...directDefs];
+			const tools: McpToolDef[] = [...directDefs];
 			if (mode !== "none" && proxiedForInfo.length > 0) {
 				tools.push(bridgeToolInfoDef(proxiedForInfo), bridgeCallToolDef());
 			}
@@ -1259,6 +1409,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					name: ACTIVATE_SKILL_TOOL_NAME,
 					description: `Activate a pi Agent Skill by name. Catalog:\n${catalogSummary(skills)}`,
 					inputSchema: activateSkillSchema(skills) as object,
+					annotations: READ_ONLY_ANNOTATIONS,
 				});
 			}
 			// Bridge-local, like activate_skill: answered from the escalation
@@ -1273,8 +1424,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					properties: { callId: { type: "string", description: "callId from the STILL RUNNING answer" } },
 					required: ["callId"],
 				},
+				annotations: READ_ONLY_ANNOTATIONS,
 			});
-			if (extras.size > 0 && mode !== "codemode") {
+			if (extras.size > 0) {
 				// agy acp silently drops large tool declarations over its per-model
 				// byte budget (fc95fd3), so the FULL tools/list size is the number a
 				// user needs when an extra or a default goes missing. Measured here,
@@ -1297,7 +1449,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (name === POLL_TOOL_NAME) {
 				const wanted = typeof args.callId === "string" ? args.callId : "";
 				mcpLog("poll-tool", { callId: wanted });
-				return answerPoll(roundTrips, wanted, signal, mcpLog);
+				return answerPoll(roundTrips, wanted, signal, mcpLog, { handoffAfter: loadConfig().pollHandoffAfter });
 			}
 			if (name === TOOL_INFO_TOOL_NAME) {
 				// Same split as tools/list, so the pair listing can never
@@ -1316,7 +1468,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// deadline with a poll handle; pi keeps executing meanwhile.
 					if (!("escalated" in r)) return r;
 					mcpLog("call-tool-escalated", { name: targetName, callId: r.callId });
-					return formatEscalatedAck(r);
+					return formatEscalatedAck(r, { immediateHandoff: loadConfig().pollHandoffAfter === 0 });
 				});
 			if (name === CALL_TOOL_NAME) {
 				const parsed = parseBridgeCallRequest(args, getBridgeTools());
@@ -1442,12 +1594,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						fileLog.log("approval-gate-agy-version-unverified", { version: cli.raw }, "warn");
 					}
 				}
-				if (mode === "dedicated") {
-					// The explicit antigravity_approve variant is planned; until it
-					// ships, dedicated stages the same shadow tools. Say so, so the
-					// config value never lies silently.
-					fileLog.log("approval-dedicated-as-shadow", {}, "warn");
-				}
 				// Legacy cleanup (issue #5): 1.6.x staged the gate into the shared
 				// workspace hooks.json, where standalone IDE/CLI sessions load it.
 				// Staging now lives in the session-private add-dir; sweep groups left
@@ -1462,6 +1608,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					const unstaged = removeGateHooks();
 					if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
 				} else {
+					const shadowCheckNames = GATE_TOOL_KINDS.filter((name) => !registeredShadowTools.has(name));
+					const collisions = mode === "shadow" ? findToolCollisions(pi.getAllTools(), shadowCheckNames) : [];
+					if (collisions.length > 0) {
+						const summary = collisions
+							.map((c) => `${c.name} (${c.path || c.source || "unknown source"})`)
+							.join(", ");
+						const reason = `shadow approval gate collides with ${summary}; set approvals.gateMode to "dedicated" or disable the conflicting extension`;
+						removeGateHooks();
+						gateUnavailable = reason;
+						fileLog.log("approval-shadow-collision", { collisions }, "error");
+						return;
+					}
 					// Script: per-realm file; 0600 because the realm token is
 					// embedded (peer review 2026-09-07). Re-stage idempotently so
 					// a partial failure on an earlier session never leaves the
@@ -1487,17 +1645,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					});
 					fileLog.log("approval-staged", { mode, script: scriptPath, ...staged }, staged.wrote ? "info" : "debug");
 
-					// Shadow bases: factory twins of pi's own builtins (public API).
+					// Gate bases: factory twins of pi's own builtins (public API).
 					// pi.getAllTools() is unusable here: it returns ToolInfo, which
-					// strips execute. Marker calls never execute; non-marker calls
-					// delegate to the twins, so behavior matches the standard
-					// builtins. The shadow replaces bash for EVERY model, so the
-					// twin gets the same shellCommandPrefix/shellPath settings pi
-					// gives its own bash (session-level bash-operations overrides
-					// are still not inherited; documented in README).
+					// strips execute. Shadow mode delegates non-marker calls to the
+					// twins (keeping shellCommandPrefix/shellPath); dedicated mode
+					// uses only label and parameter schema and never executes locally.
 					const gateCwd = process.cwd();
-					const bases: Record<string, AnyToolDefinition> = {
-						bash: createBashToolDefinition(gateCwd, bashSettingsOptions(pi)) as unknown as AnyToolDefinition,
+					const bases: Record<GateToolKind, AnyToolDefinition> = {
+						bash: (mode === "shadow"
+							? createBashToolDefinition(gateCwd, bashSettingsOptions(pi))
+							: createBashToolDefinition(gateCwd)) as unknown as AnyToolDefinition,
 						write: createWriteToolDefinition(gateCwd) as unknown as AnyToolDefinition,
 						edit: createEditToolDefinition(gateCwd) as unknown as AnyToolDefinition,
 					};
@@ -1528,14 +1685,39 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						return ok ? { allow: true } : { allow: false, reason: `declined in pi (agy ${tool})` };
 					};
 					const handle = r.handle;
-					for (const [name, base] of Object.entries(bases)) {
+					for (const [kind, base] of Object.entries(bases) as Array<[GateToolKind, AnyToolDefinition]>) {
 						pi.registerTool(
-							createShadowTool(base, policy, { verifyTicket: (t) => handle.approvals.has(t) }),
+							mode === "dedicated"
+								? createDedicatedGateTool(kind, base, policy, { verifyTicket: (t) => handle.approvals.has(t) })
+								: createShadowTool(base, policy, { verifyTicket: (t) => handle.approvals.has(t) }),
 						);
+						if (mode === "shadow") registeredShadowTools.add(kind);
 					}
-					// The park is wired ONLY after the shadows are registered: an
+					if (mode === "dedicated") {
+						const registeredNames = new Set(pi.getAllTools().map((t) => t.name));
+						const dropped = DEDICATED_GATE_TOOL_NAMES.filter((name) => !registeredNames.has(name));
+						if (dropped.length > 0) {
+							const reason = `dedicated approval gate tools were filtered out by pi (${dropped.join(", ")}); add them to --tools or avoid --no-tools`;
+							removeGateHooks();
+							gateUnavailable = reason;
+							fileLog.log("approval-dedicated-filtered", { dropped }, "error");
+							return;
+						}
+						if (askMode === "allow") {
+							fileLog.log(
+								"approval-dedicated-allow",
+								{
+									message:
+										"dedicated gate mode with approvals.mode=allow leaves agy_bash/agy_write/agy_edit ungated by third-party bash/write/edit extensions",
+								},
+								"warn",
+							);
+						}
+					}
+					// The park is wired ONLY after the gate tools are registered: an
 					// approval toolUse must never dispatch to the REAL builtin and
 					// execute locally.
+					roundTrips.approvalGateMode = mode === "dedicated" ? "dedicated" : "shadow";
 					roundTrips.approvalPark = handle.approvals;
 					gateUnavailable = undefined;
 				}
@@ -1560,12 +1742,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// exit. The drivers are process-lifetime singletons; closing them with
 			// "shutdown" latched them permanently and every later turn failed with
 			// "ACP driver is shut down." (regression 2026-09-07). Recycle kills the
-			// connection now; the next turn respawns it. event.reason is
-			// deliberately ignored: recycle is correct even on real process exit
-			// ("quit") - the connection kill is identical and nothing runs after.
+			// connection now; the next turn respawns it. Always release the staged
+			// home here so /reload never leaks old-factory dirs; surviving drivers
+			// re-stage at the exact same path via their fixed #homeTag.
 			await streamDriver.close("recycle", "session shutdown");
 			await acpDriver.close("recycle", "session shutdown");
 			await workerAcpDriver.close("recycle", "session shutdown");
+			acpDriver.releaseHome();
+			workerAcpDriver.releaseHome();
 			roundTrips.failAll(FAIL_REASON_SHUTDOWN);
 			workerRoundTrips.failAll(FAIL_REASON_SHUTDOWN);
 			wr?.remove();
@@ -1593,6 +1777,7 @@ interface AgyCommandCtx {
 	/** Lean latch (engine acp + opt-in), same lifetime as engine. */
 	leanAgent: boolean;
 	getMcpPort: () => number | null;
+	getGateUnavailable: () => string | undefined;
 	/** stream-json MCP-home isolation state (issue #14): false when the CLI
 	 *  refused --gemini_dir or a sandbox override kept the legacy path. */
 	streamIsolated: boolean;
@@ -1631,18 +1816,18 @@ function doctorDirectToolsLines(ctx: AgyCommandCtx): string[] {
 	if (names.length === 0) return [];
 	if (ctx.engine !== "acp") return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive on stream-json (ACP-only)`];
 	if (ctx.leanAgent) return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive under lean agent`];
-	if (loadConfig().bridgeTools === "codemode") return [`  direct-tools:  ${names.length} name(s) in ${DIRECT_TOOLS_FILE} inactive in codemode mode (the catalog is codemode-only)`];
+	const mode = loadConfig().bridgeTools;
 	const authorized = ctx.bridgeTools();
 	const live: string[] = [];
 	const ignored: string[] = [];
 	for (const name of names) {
-		if (name === "codemode") ignored.push("codemode (stays proxied, issue #57)");
+		if (name === "codemode" && mode !== "codemode") ignored.push("codemode (stays proxied, issue #57)");
 		else if (authorized.some((tool) => tool.name === name)) live.push(name);
 		else ignored.push(`${name} (not active in pi)`);
 	}
 	// The one number a user needs when agy silently drops a declaration over
 	// its per-model byte budget (fc95fd3): the full direct-catalog size.
-	const { directDefs } = bridgeCatalogSplit(authorized, { mode: loadConfig().bridgeTools, lean: ctx.leanAgent, extras: resolveDirectToolExtras(ctx.engine, ctx.leanAgent) });
+	const { directDefs } = bridgeCatalogSplit(authorized, { mode, lean: ctx.leanAgent, extras: resolveDirectToolExtras(ctx.engine, ctx.leanAgent) });
 	const size = `direct declarations ${Buffer.byteLength(JSON.stringify(directDefs))} bytes`;
 	const parts = [
 		live.length > 0 ? `live: ${live.join(", ")}` : "no live names",
@@ -1675,6 +1860,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("bridge tools:", config.bridgeTools),
 		row("digest:", config.digest ? "on" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
+		row("ACP elicitation:", config.acp.elicitation ? "on" : "off"),
 		// issue #23: unparseable hand-edited values must not fail silently.
 		...(config.parseWarnings ?? []).map((w, i) => row(i === 0 ? "config warnings:" : "", w)),
 	];
@@ -1699,7 +1885,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|background-watch on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|sessions|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|elicitation on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async (args, cmdCtx: ExtensionCommandContext) => {
 			const ui = cmdCtx.ui;
 			if (ui) ctx.setActiveUi(ui);
@@ -1713,6 +1899,106 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				ctx.store.clear();
 				ctx.pendingCompactionHandoff.clear();
 				ui?.notify("Cleared all antigravity session bindings.", "info");
+				return;
+			}
+			if (sub === "sessions") {
+				if (ctx.engine !== "acp") {
+					ui?.notify("sessions import requires the ACP engine. /agy engine acp, then restart pi.", "warning");
+					return;
+				}
+				if (ctx.acpDriver.activeHandle) {
+					ui?.notify("Wait for the current Antigravity turn to finish before listing sessions.", "warning");
+					return;
+				}
+				let sessions: Awaited<ReturnType<AcpDriver["listSessions"]>>;
+				try {
+					sessions = await ctx.acpDriver.listSessions(cmdCtx.cwd);
+				} catch (err) {
+					ui?.notify(`Could not list Antigravity sessions: ${err instanceof Error ? err.message : String(err)}`, "error");
+					return;
+				}
+				if (sessions.length === 0) {
+					ui?.notify("No saved Antigravity sessions found.", "info");
+					return;
+				}
+				const shown = sessions.slice(0, 30);
+				const labels = shown.map((session, index) => {
+					const title = session.title?.trim() || "(untitled)";
+					const when = session.updatedAt ? ` ${session.updatedAt}` : "";
+					return `${index + 1}. ${title}${when} [${session.sessionId.slice(0, 8)}]`;
+				});
+				const listing = `showing ${shown.length} of ${sessions.length}`;
+				if (!ui) {
+					console.log([`antigravity sessions (${listing}):`, ...labels].join("\n"));
+					return;
+				}
+				const picked = await withDialogLock(() =>
+					ui.select(`Import an Antigravity session into a new Pi session (${listing})`, labels),
+				);
+				if (picked === undefined) return;
+				const pickedIndex = labels.indexOf(picked);
+				if (pickedIndex < 0) return;
+				const target = shown[pickedIndex]!;
+				const updatedMs = target.updatedAt ? Date.parse(target.updatedAt) : Number.NaN;
+				const importer = new SessionReplayImporter({
+					timestamp: Number.isFinite(updatedMs) ? updatedMs : undefined,
+				});
+				const model = cmdCtx.model?.provider === "antigravity" ? cmdCtx.model.id : "gemini-4-neon";
+				let forkedId: string;
+				try {
+					forkedId = await ctx.acpDriver.replaySession(target.sessionId, target.cwd || cmdCtx.cwd, (update) =>
+						importer.push(update, { model, sessionId: target.sessionId }),
+					);
+				} catch (err) {
+					ui.notify(`Could not import session ${target.sessionId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`, "error");
+					return;
+				}
+				const messages = importer.finish({ model, sessionId: target.sessionId });
+				if (messages.length === 0) {
+					ui.notify(`Antigravity session ${target.sessionId.slice(0, 8)} replayed no messages; import cancelled.`, "warning");
+					return;
+				}
+				const title = target.title?.trim();
+				const created = await cmdCtx.newSession({
+					setup: async (sessionManager) => {
+						for (const message of messages) sessionManager.appendMessage(message);
+						if (title) sessionManager.appendSessionInfo(title);
+					},
+					withSession: async (replacedCtx) => {
+						const sid = (replacedCtx.sessionManager as { getSessionId?: () => string }).getSessionId?.();
+						if (!sid) {
+							replacedCtx.ui.notify("Could not determine the new Pi session id; Antigravity session not bound.", "error");
+							return;
+						}
+						const key = sessionKey({ sessionId: sid }, replacedCtx.cwd, ctx.engine, ctx.leanAgent);
+						const last = messages[messages.length - 1];
+						ctx.store.set(key, {
+							conversationId: forkedId,
+							lastStepIdx: -1,
+							lastMessageCount: messages.length,
+							...(last ? { digestBoundary: boundaryFingerprint(last) } : {}),
+						});
+						replacedCtx.ui.notify(
+							`Imported Antigravity session "${title || target.sessionId.slice(0, 8)}" (${messages.length} messages, forked copy). Select an antigravity model to continue it.`,
+							"info",
+						);
+					},
+				});
+				if (created.cancelled) ui.notify("Session import cancelled.", "info");
+				return;
+			}
+			if (sub === "elicitation") {
+				if (val === "on" || val === "off") {
+					const next = saveConfig({ acp: { elicitation: val === "on" } });
+					ui?.notify(
+						next.acp.elicitation
+							? "ACP elicitation on. The next ACP connection advertises form elicitation and routes agy questions through Pi dialogs; an idle connection reconnects automatically on next use."
+							: "ACP elicitation off. The next ACP connection does not advertise form elicitation and agy falls back to chat text; an idle connection reconnects automatically on next use.",
+						"info",
+					);
+				} else {
+					ui?.notify(`ACP elicitation: ${loadConfig().acp.elicitation ? "on" : "off"}\nusage: /agy elicitation on|off`, "info");
+				}
 				return;
 			}
 			if (sub === "patch-cleanup") {
@@ -1864,7 +2150,14 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					for (const entry of snap.lifecycle.slice(-5)) lines.push(`    ${entry}`);
 				}
 				if (engine === "acp") lines.push("  acp transport: agy acp (shared CLI authentication, isolated MCP home)");
-			if (engine === "acp" && resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off"
+			const resolvedGateMode = resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions());
+			const gateProblem = ctx.getGateUnavailable();
+			if (gateProblem) {
+				lines.push(`  approval gate: UNAVAILABLE (${gateProblem})`);
+			} else if (resolvedGateMode === "dedicated") {
+				lines.push("  approval gate: dedicated (agy_bash, agy_write, agy_edit); third-party extensions matching bash/write/edit do not gate these calls, so approvals.mode is the sole policy");
+			}
+			if (engine === "acp" && resolvedGateMode !== "off"
 				&& rawCliCheck.status === "ok" && agyVersionVerdict(rawCliCheck.raw, "1.5.12").status === "unsupported") {
 				// Same condition as the session_start wiring warn, surfaced here
 				// because a daily-log-only signal is easy to miss (review S2).
@@ -2360,7 +2653,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			description:
 				"AskAntigravity one-shot delegation tool: model used when its caller omits the model param. Callers may override per call; this is only the fallback. flash/pro/gemini, or an exact id. Does not affect the provider model you pick in /model.",
 			currentValue: config.defaultModel,
-			values: ["flash", "pro", "gemini", "gemini-4-hydrogen"],
+			values: ["flash", "pro", "gemini", "gemini-helium"],
 		},
 		{
 			id: "thinking",
@@ -2426,6 +2719,14 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			currentValue: config.acp.sessionRetryOnTimeout ? "on" : "off",
 			values: ["off", "on"],
 		},
+		{
+			id: "acp-elicitation",
+			label: "ACP elicitation",
+			description:
+				"Advertise ACP form elicitation and answer agy's structured questions through Pi dialogs. Off by default: agy asks in normal chat text until enabled. The next connection applies a change; an idle connection reconnects automatically.",
+			currentValue: config.acp.elicitation ? "on" : "off",
+			values: ["off", "on"],
+		},
 	];
 
 	const resolved = await ui.custom<string | undefined>(
@@ -2472,6 +2773,11 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 							pending.acp = {
 								...pending.acp,
 								sessionRetryOnTimeout: newValue === "on",
+							};
+						} else if (id === "acp-elicitation") {
+							pending.acp = {
+								...pending.acp,
+								elicitation: newValue === "on",
 							};
 						}
 					},
@@ -2529,6 +2835,9 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			pending.acp?.sessionTimeoutMs !== undefined ? `ACP session timeout=${next.acp.sessionTimeoutMs}ms` : null,
 			pending.acp?.sessionRetryOnTimeout !== undefined
 				? `ACP session/new retry=${next.acp.sessionRetryOnTimeout ? "on" : "off"}`
+				: null,
+			pending.acp?.elicitation !== undefined
+				? `ACP elicitation=${next.acp.elicitation ? "on" : "off"}`
 				: null,
 		]
 			.filter(Boolean)

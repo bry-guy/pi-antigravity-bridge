@@ -2,7 +2,7 @@
 // (tests/helpers/fake-acp-server.mjs, spawned over stdio). No quota, no
 // network: the fake speaks the exact wire shape captured in probe-logs/.
 
-import { afterAll, describe, test } from "vitest";
+import { afterAll, describe, test, vi } from "vitest";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,7 +11,12 @@ import { fileURLToPath } from "node:url";
 import { AcpDriver } from "../src/acp/driver.js";
 import { OutboundFrameBudgetError } from "../src/acp/frame-pack.js";
 import type { AcpPermissionHandler } from "../src/acp/connection.js";
-import type { DriverActivity } from "../src/driver-types.js";
+import type { AcpElicitationHandler } from "../src/acp/elicitation.js";
+import {
+	effectiveIdleTimeoutMs,
+	notificationStretchUntilMs,
+	type DriverActivity,
+} from "../src/driver-types.js";
 
 const FAKE_SERVER = fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url));
 const SESSION_ID = "fake-session-0001";
@@ -44,6 +49,9 @@ async function runDriver(
 		permissionPolicy?: () => "auto" | "deny";
 		gateActive?: () => boolean;
 		onPermissionRequest?: AcpPermissionHandler;
+		onElicitationRequest?: AcpElicitationHandler;
+		elicitationEnabled?: () => boolean;
+		elicitationParkMs?: number;
 		onSessionBound?: (info: { sessionId: string; reused: boolean; fresh: boolean }) => void;
 		onBeforePrompt?: (info: { sessionId: string }) => void;
 		onSessionLoadFailed?: (info: { sessionId: string; error: unknown }) => { prompt: string; contextBlock?: { uri: string; text: string }; images?: Array<{ data: string; mimeType: string }> } | void;
@@ -67,6 +75,9 @@ async function runDriver(
 		gateActive: opts.gateActive,
 		onPermissionRequest: opts.onPermissionRequest,
 		permissionParkMs: opts.permissionParkMs,
+		onElicitationRequest: opts.onElicitationRequest,
+		elicitationEnabled: opts.elicitationEnabled,
+		elicitationParkMs: opts.elicitationParkMs,
 		log: opts.log ?? (() => {}),
 	});
 	const activities: DriverActivity[] = [];
@@ -424,6 +435,25 @@ describe("acp/driver permission parking", () => {
 		assert.equal(outcome.status, "OK");
 		// The dialog runs once; the identical second request rides memory.
 		assert.equal(calls, 1);
+		const answers = (sentRequests(run._logPath) as Array<{ _permissionAnswer?: string }>)
+			.filter((r) => r._permissionAnswer !== undefined)
+			.map((r) => r._permissionAnswer);
+		assert.deepEqual(answers, ["always", "always"]);
+	});
+
+	test("allow_always is not reused when the same title carries different input", async () => {
+		let calls = 0;
+		const run = await tracked("permission-different-input", {
+			prompt: "make the file",
+			skipPermissions: false,
+			onPermissionRequest: async () => {
+				calls += 1;
+				return "always";
+			},
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.equal(calls, 2);
 		const answers = (sentRequests(run._logPath) as Array<{ _permissionAnswer?: string }>)
 			.filter((r) => r._permissionAnswer !== undefined)
 			.map((r) => r._permissionAnswer);
@@ -1540,4 +1570,632 @@ describe("history-sync driver surface", () => {
 		assert.equal(outcome.promptAttempted, true);
 		run.cleanup();
 	}, 10_000);
+});
+
+describe("NotificationTimeoutSeconds idle stretch (issue #64)", () => {
+	test("notificationStretchUntilMs and effectiveIdleTimeoutMs compute, cap, and decay", () => {
+		const now = 1_000_000;
+		assert.equal(notificationStretchUntilMs({}, now), undefined);
+		assert.equal(notificationStretchUntilMs({ NotificationTimeoutSeconds: 0 }, now), undefined);
+		assert.equal(notificationStretchUntilMs({ NotificationTimeoutSeconds: -5 }, now), undefined);
+		assert.equal(notificationStretchUntilMs({ NotificationTimeoutSeconds: "120" }, now), undefined);
+		assert.equal(notificationStretchUntilMs({ NotificationTimeoutSeconds: 120 }, now), now + 150_000);
+		// Capped at 30 minutes even for huge NotificationTimeoutSeconds.
+		assert.equal(notificationStretchUntilMs({ NotificationTimeoutSeconds: 86_400 }, now), now + 30 * 60_000);
+
+		assert.equal(effectiveIdleTimeoutMs(0, now + 60_000, now), 0);
+		assert.equal(effectiveIdleTimeoutMs(60_000, now + 150_000, now), 150_000);
+		assert.equal(effectiveIdleTimeoutMs(60_000, now + 150_000, now + 160_000), 60_000);
+	});
+
+	test("AcpDriver stretches idle guard past tool_done + waiting text for native NotificationTimeoutSeconds", async () => {
+		const dir = tmpDir();
+		const serverScript = path.join(dir, "notif-server.mjs");
+		fs.writeFileSync(
+			serverScript,
+			`
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+	}
+	if (msg.method === "session/new") {
+		return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1" } });
+	}
+	if (msg.method === "session/set_mode" || msg.method === "session/set_model" || msg.method === "session/set_config_option") {
+		return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+	}
+	if (msg.method === "session/prompt") {
+		const isMcp = String(msg.params?.prompt?.[0]?.text ?? "").includes("mcp");
+		const toolName = isMcp ? "mcp_pi-bridge_bash" : undefined;
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: {
+				sessionId: "s-1",
+				update: {
+					sessionUpdate: "tool_call",
+					toolCallId: "tc-1",
+					kind: "execute",
+					title: "sleep 1",
+					...(toolName ? { name: toolName } : {}),
+					rawInput: { CommandLine: "sleep 1", WaitMsBeforeAsync: 500, NotificationTimeoutSeconds: 2 },
+				},
+			},
+		});
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { sessionId: "s-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", rawOutput: "background" } },
+		});
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "waiting... " } } },
+		});
+		setTimeout(() => {
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "repro-done" } } },
+			});
+			send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+		}, 600);
+	}
+});
+`,
+		);
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [serverScript],
+			log: () => {},
+		});
+		cleanups.push(() => {
+			void driver.close("shutdown");
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+
+		// Native run_command (no mcpServer) stretches 300ms idle guard past 600ms silent wait.
+		const nativeHandle = await driver.run({
+			cwd: dir,
+			model: "gemini-4-hydrogen",
+			effort: "low",
+			mode: "accept-edits",
+			skipPermissions: true,
+			prompt: "native",
+			timeoutMin: 0,
+			inactivityMin: 0.005, // 300ms base idle guard
+		});
+		const nativeOutcome = await nativeHandle.outcome;
+		assert.equal(nativeOutcome.status, "OK");
+		assert.match(nativeOutcome.response, /repro-done/);
+
+		// MCP tool with NotificationTimeoutSeconds does NOT stretch the guard and stalls at 300ms.
+		const mcpHandle = await driver.run({
+			cwd: dir,
+			model: "gemini-4-hydrogen",
+			effort: "low",
+			mode: "accept-edits",
+			skipPermissions: true,
+			prompt: "mcp",
+			timeoutMin: 0,
+			inactivityMin: 0.005,
+		});
+		const mcpOutcome = await mcpHandle.outcome;
+		assert.equal(mcpOutcome.status, "ERROR");
+		assert.match(mcpOutcome.error ?? "", /ACP stalled/);
+	}, 10_000);
+
+	test("mid-stretch frames recompute remaining stretch instead of re-extending full window", async () => {
+		const dir = tmpDir();
+		const serverScript = path.join(dir, "decay-server.mjs");
+		fs.writeFileSync(
+			serverScript,
+			`
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+	if (msg.method === "session/new") return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1" } });
+	if (msg.method === "session/set_mode" || msg.method === "session/set_model" || msg.method === "session/set_config_option") return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+	if (msg.method === "session/prompt") {
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: {
+				sessionId: "s-1",
+				update: {
+					sessionUpdate: "tool_call",
+					toolCallId: "tc-1",
+					kind: "execute",
+					title: "sleep 1",
+					rawInput: { NotificationTimeoutSeconds: 1 },
+				},
+			},
+		});
+		// Emit a mid-stretch chunk after 50ms, then go silent.
+		setTimeout(() => {
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "still waiting" } } },
+			});
+		}, 50);
+	}
+});
+`,
+		);
+		let clock = 1_000_000;
+		const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [serverScript],
+			log: () => {},
+		});
+		cleanups.push(() => {
+			nowSpy.mockRestore();
+			void driver.close("shutdown");
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+
+		const handle = await driver.run({
+			cwd: dir,
+			model: "gemini-4-hydrogen",
+			effort: "low",
+			mode: "accept-edits",
+			skipPermissions: true,
+			prompt: "decay",
+			timeoutMin: 0,
+			inactivityMin: 0.003, // 180ms base idle guard
+		});
+		// Advance clock to 250ms before the 31_000ms stretch deadline once tool_start lands,
+		// before the 50ms chunk arrives. Without re-arming via effectiveIdleTimeoutMs,
+		// refresh() would re-arm another 31_000ms and time out the test.
+		for (let activity = await handle.next(); activity; activity = await handle.next()) {
+			if (activity.type === "tool_start") {
+				clock = 1_030_750;
+			}
+		}
+		const outcome = await handle.outcome;
+		assert.equal(outcome.status, "ERROR");
+		assert.match(outcome.error ?? "", /ACP stalled/);
+	}, 5_000);
+
+	test("inactivityMin 0 stays disabled and park/unpark preserves active stretch", async () => {
+		const dir = tmpDir();
+		const serverScript = path.join(dir, "park-stretch-server.mjs");
+		fs.writeFileSync(
+			serverScript,
+			`
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+	if (msg.method === "session/new") return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1" } });
+	if (msg.method === "session/set_mode" || msg.method === "session/set_model" || msg.method === "session/set_config_option") return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+	if (msg.method === "session/prompt") {
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: {
+				sessionId: "s-1",
+				update: {
+					sessionUpdate: "tool_call",
+					toolCallId: "tc-1",
+					kind: "execute",
+					title: "sleep 1",
+					rawInput: { NotificationTimeoutSeconds: 2 },
+				},
+			},
+		});
+		setTimeout(() => {
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "park-stretch-ok" } } },
+			});
+			send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+		}, 600);
+	}
+});
+`,
+		);
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [serverScript],
+			log: () => {},
+		});
+		cleanups.push(() => {
+			void driver.close("shutdown");
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+
+		// 1. inactivityMin: 0 remains disabled even when NotificationTimeoutSeconds is present.
+		const zeroHandle = await driver.run({
+			cwd: dir,
+			model: "gemini-4-hydrogen",
+			effort: "low",
+			mode: "accept-edits",
+			skipPermissions: true,
+			prompt: "zero",
+			timeoutMin: 0,
+			inactivityMin: 0,
+		});
+		const zeroOutcome = await zeroHandle.outcome;
+		assert.equal(zeroOutcome.status, "OK");
+		assert.match(zeroOutcome.response, /park-stretch-ok/);
+
+		// 2. Park + kickIdle during an active stretch preserves the stretch across unpark.
+		const parkHandle = await driver.run({
+			cwd: dir,
+			model: "gemini-4-hydrogen",
+			effort: "low",
+			mode: "accept-edits",
+			skipPermissions: true,
+			prompt: "park",
+			timeoutMin: 0,
+			inactivityMin: 0.005, // 300ms base idle guard
+		});
+		for (let activity = await parkHandle.next(); activity; activity = await parkHandle.next()) {
+			if (activity.type === "tool_start") {
+				parkHandle.pushExternal({ type: "bridge_call", callId: "c1", name: "read", args: {} });
+				await new Promise((r) => setTimeout(r, 50));
+				driver.kickIdle();
+			}
+		}
+		const parkOutcome = await parkHandle.outcome;
+		assert.equal(parkOutcome.status, "OK");
+		assert.match(parkOutcome.response, /park-stretch-ok/);
+	}, 10_000);
+});
+
+describe("acp driver stable --gemini-dir", () => {
+	function readGeminiDirs(logPath: string): string[] {
+		const lines = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+		const dirs: string[] = [];
+		for (const line of lines) {
+			const parsed = JSON.parse(line) as { _argv?: string[] };
+			if (!parsed._argv) continue;
+			const idx = parsed._argv.indexOf("--gemini-dir");
+			if (idx >= 0 && parsed._argv[idx + 1]) dirs.push(parsed._argv[idx + 1]!);
+		}
+		return dirs;
+	}
+
+	test("reuses identical --gemini-dir across recycle and deletes it on releaseHome", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-stable-driver-"));
+		const logPath = path.join(dir, "acp.log");
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url))],
+			isolateHome: true,
+			extraEnv: { ACP_FAKE_SCENARIO: "happy", ACP_FAKE_LOG: logPath, ACP_FAKE_LOG_ARGV: "1" },
+		});
+		try {
+			const h1 = await driver.run({ cwd: dir, model: "gemini-4-hydrogen", effort: "low", mode: "accept-edits", skipPermissions: true, prompt: "one" });
+			assert.equal((await h1.outcome).status, "OK");
+			await driver.close("recycle", "test");
+			const h2 = await driver.run({ cwd: dir, model: "gemini-4-hydrogen", effort: "low", mode: "accept-edits", skipPermissions: true, prompt: "two" });
+			assert.equal((await h2.outcome).status, "OK");
+
+			const dirs = readGeminiDirs(logPath);
+			assert.equal(dirs.length, 2);
+			assert.equal(dirs[0], dirs[1]);
+			assert.equal(fs.existsSync(dirs[0]!), true);
+
+			await driver.close("recycle", "quit");
+			driver.releaseHome();
+			assert.equal(fs.existsSync(dirs[0]!), false);
+		} finally {
+			await driver.close("shutdown");
+			driver.releaseHome();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("separate drivers in the same pid get distinct --gemini-dir paths", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-stable-two-"));
+		const logA = path.join(dir, "a.log");
+		const logB = path.join(dir, "b.log");
+		const mk = (logPath: string) => new AcpDriver({
+			bin: process.execPath,
+			binArgs: [fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url))],
+			isolateHome: true,
+			extraEnv: { ACP_FAKE_SCENARIO: "happy", ACP_FAKE_LOG: logPath, ACP_FAKE_LOG_ARGV: "1" },
+		});
+		const driverA = mk(logA);
+		const driverB = mk(logB);
+		try {
+			const hA = await driverA.run({ cwd: dir, model: "gemini-4-hydrogen", effort: "low", mode: "accept-edits", skipPermissions: true, prompt: "a" });
+			const hB = await driverB.run({ cwd: dir, model: "gemini-4-hydrogen", effort: "low", mode: "accept-edits", skipPermissions: true, prompt: "b" });
+			assert.equal((await hA.outcome).status, "OK");
+			assert.equal((await hB.outcome).status, "OK");
+
+			const dirsA = readGeminiDirs(logA);
+			const dirsB = readGeminiDirs(logB);
+			assert.equal(dirsA.length, 1);
+			assert.equal(dirsB.length, 1);
+			assert.notEqual(dirsA[0], dirsB[0]);
+
+			await driverA.close("shutdown");
+			assert.equal(fs.existsSync(dirsB[0]!), true);
+		} finally {
+			await driverA.close("shutdown");
+			await driverB.close("shutdown");
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("acp/driver queue abort and FIFO", () => {
+	test("an aborted queued run rejects immediately, never dispatches, and preserves order", async () => {
+		const dir = tmpDir();
+		const logPath = path.join(dir, "fake-log.jsonl");
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [FAKE_SERVER],
+			extraEnv: { ACP_FAKE_SCENARIO: "queue", ACP_FAKE_LOG: logPath },
+			log: () => {},
+		});
+		const aCtl = new AbortController();
+		const bCtl = new AbortController();
+		const cCtl = new AbortController();
+		try {
+			const base = {
+				cwd: dir,
+				model: "gemini-3.8-flash",
+				mode: "accept-edits" as const,
+				skipPermissions: true,
+				conversationId: null,
+				timeoutMin: 5,
+				inactivityMin: 5,
+			};
+			const hA = await driver.run({ ...base, prompt: "A", signal: aCtl.signal });
+			const bPromise = driver.run({ ...base, prompt: "B", signal: bCtl.signal });
+			await new Promise((r) => setTimeout(r, 30));
+			const abortAt = Date.now();
+			bCtl.abort();
+			await assert.rejects(bPromise, /aborted before start/);
+			assert.ok(Date.now() - abortAt < 200, "queued abort must reject without waiting for the active turn");
+
+			let aSettled = false;
+			const aOutcomePromise = hA.outcome.then((outcome) => {
+				aSettled = true;
+				return outcome;
+			});
+			const cPromise = driver.run({ ...base, prompt: "C", signal: cCtl.signal });
+			const race = await Promise.race([
+				cPromise.then(() => "resolved" as const),
+				new Promise<"pending">((r) => setTimeout(() => r("pending"), 50)),
+			]);
+			assert.equal(race, "pending", "C must wait behind A");
+
+			const aOutcome = await aOutcomePromise;
+			assert.equal(aOutcome.status, "OK");
+			const hC = await cPromise;
+			assert.equal(aSettled, true);
+			assert.equal((await hC.outcome).status, "OK");
+
+			const prompts = sentRequests(logPath)
+				.filter((r) => r.method === "session/prompt")
+				.map((r) => ((r.params as { prompt: Array<{ text: string }> }).prompt[0]?.text ?? ""));
+			assert.deepEqual(prompts, ["A", "C"]);
+		} finally {
+			aCtl.abort();
+			bCtl.abort();
+			cCtl.abort();
+			await driver.close("shutdown").catch(() => {});
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}, 15_000);
+});
+
+
+describe("acp/driver elicitation opt-in", () => {
+	test("advertises form capability and relays a form answer", async () => {
+		const seen: Array<{ message: string; schema: unknown }> = [];
+		const run = await tracked("elicitation", {
+			onElicitationRequest: async (req) => {
+				seen.push({ message: req.message, schema: req.requestedSchema });
+				return { action: "accept", content: { color: "blue" } };
+			},
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.equal(seen.length, 1);
+		assert.equal(seen[0]!.message, "Pick a color");
+		const init = sentRequests(run._logPath).find((r) => r.method === "initialize") as {
+			params: { clientCapabilities: { elicitation?: unknown }; clientInfo?: { name?: string; title?: string; version?: string } };
+		};
+		assert.deepEqual(init.params.clientCapabilities.elicitation, { form: {} });
+		assert.equal(init.params.clientInfo?.name, "pi-antigravity-bridge");
+		assert.equal(init.params.clientInfo?.title, "Pi Antigravity Bridge");
+		assert.match(init.params.clientInfo?.version ?? "", /^\d+\.\d+\.\d+/);
+		assert.match(textOf(run.activities), /ELICIT-accept/);
+		assert.match(textOf(run.activities), /blue/);
+		const answer = sentRequests(run._logPath).find((r) => "_elicitationResponse" in r) as {
+			_elicitationResponse: { action: string; content: { color: string } };
+		};
+		assert.equal(answer._elicitationResponse.action, "accept");
+		assert.equal(answer._elicitationResponse.content.color, "blue");
+	});
+
+	test("does not advertise elicitation when the handler is absent or disabled", async () => {
+		const off = await tracked("happy", { onElicitationRequest: async () => ({ action: "cancel" }), elicitationEnabled: () => false });
+		await off.handle.outcome;
+		const initOff = sentRequests(off._logPath).find((r) => r.method === "initialize") as {
+			params: { clientCapabilities: { elicitation?: unknown } };
+		};
+		assert.equal(initOff.params.clientCapabilities.elicitation, undefined);
+
+		const absent = await tracked("happy", {});
+		await absent.handle.outcome;
+		const initAbsent = sentRequests(absent._logPath).find((r) => r.method === "initialize") as {
+			params: { clientCapabilities: { elicitation?: unknown } };
+		};
+		assert.equal(initAbsent.params.clientCapabilities.elicitation, undefined);
+	});
+
+	test("a request without a handler fails closed to cancel", async () => {
+		const run = await tracked("elicitation", {});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.match(textOf(run.activities), /ELICIT-cancel/);
+	});
+
+	test("handler cancel returns the cancel action to the server", async () => {
+		const run = await tracked("elicitation", {
+			onElicitationRequest: async () => ({ action: "cancel" }),
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.match(textOf(run.activities), /ELICIT-cancel/);
+	});
+
+	test("elicitation timeout cancels the request", async () => {
+		const run = await tracked("elicitation", {
+			elicitationParkMs: 50,
+			onElicitationRequest: () => new Promise(() => {}),
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.match(textOf(run.activities), /ELICIT-cancel/);
+		const answer = sentRequests(run._logPath).find((r) => "_elicitationResponse" in r) as {
+			_elicitationResponse: { action: string };
+		};
+		assert.equal(answer._elicitationResponse.action, "cancel");
+	});
+
+	test("elicitation mismatched sessionId fails closed without calling the handler", async () => {
+		let calls = 0;
+		const run = await tracked("elicitation-mismatch", {
+			onElicitationRequest: async () => {
+				calls += 1;
+				return { action: "accept", content: { color: "red" } };
+			},
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.equal(calls, 0);
+		assert.match(textOf(run.activities), /ELICIT-cancel/);
+	});
+
+	test("a slow elicitation pauses the turn budget instead of eating it", async () => {
+		const run = await tracked("elicitation", {
+			prompt: "ask",
+			timeoutMin: 0.01,
+			onElicitationRequest: () => new Promise((r) => setTimeout(() => r({ action: "accept", content: { color: "blue" } }), 900)),
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.match(textOf(run.activities), /ELICIT-accept/);
+	}, 20_000);
+
+	test("abort cancels a parked elicitation without teardown", async () => {
+		const controller = new AbortController();
+		let aborted = false;
+		const started = runDriver("elicitation", {
+			prompt: "ask",
+			signal: controller.signal,
+			onElicitationRequest: (_req, signal) => {
+				signal?.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return new Promise(() => {});
+			},
+		});
+		await new Promise((r) => setTimeout(r, 400));
+		controller.abort();
+		const run = await started;
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.aborted, true);
+		assert.equal(aborted, true);
+		assert.equal(run.driver.snapshot().acp?.kills, 0);
+		// Wait for the fake ACP child process to flush the cancel response to its log.
+		const deadline = Date.now() + 2_000;
+		let answer: { _elicitationResponse?: { action?: string } } | undefined;
+		while (!answer && Date.now() < deadline) {
+			answer = (sentRequests(run._logPath) as Array<{ _elicitationResponse?: { action?: string } }>).find(
+				(r) => r._elicitationResponse !== undefined,
+			);
+			if (!answer) await new Promise((r) => setTimeout(r, 20));
+		}
+		assert.equal(answer?._elicitationResponse?.action, "cancel");
+		run.cleanup();
+	}, 15_000);
+
+	test("connection death aborts an open elicitation form", async () => {
+		let aborted = false;
+		const run = await tracked("elicitation-then-die", {
+			prompt: "ask",
+			onElicitationRequest: (_req, signal) => {
+				signal?.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return new Promise(() => {});
+			},
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "ERROR");
+		assert.equal(aborted, true);
+	});
+
+	test("toggling elicitation recycles the idle connection for a fresh handshake", async () => {
+		const dir = tmpDir();
+		const logPath = path.join(dir, "log.jsonl");
+		let enabled = true;
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [FAKE_SERVER],
+			extraEnv: { ACP_FAKE_SCENARIO: "happy", ACP_FAKE_LOG: logPath },
+			onElicitationRequest: async () => ({ action: "cancel" }),
+			elicitationEnabled: () => enabled,
+			log: () => {},
+		});
+		cleanups.push(() => {
+			void driver.close("shutdown");
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+		const runOne = async () => {
+			const handle = await driver.run({
+				cwd: dir,
+				model: "gemini-3.8-flash",
+				effort: "low",
+				mode: "accept-edits",
+				skipPermissions: true,
+				prompt: "hi",
+			});
+			assert.equal((await handle.outcome).status, "OK");
+		};
+		await runOne();
+		enabled = false;
+		await runOne();
+		const inits = sentRequests(logPath).filter((r) => r.method === "initialize") as Array<{
+			params: { clientCapabilities: { elicitation?: unknown } };
+		}>;
+		assert.equal(inits.length, 2);
+		assert.deepEqual(inits[0]?.params.clientCapabilities.elicitation, { form: {} });
+		assert.equal(inits[1]?.params.clientCapabilities.elicitation, undefined);
+	});
+});
+
+describe("acp/driver session import serialization", () => {
+	test("listSessions waits for the active turn instead of overlapping its updates", async () => {
+		const run = await tracked("park", { prompt: "park me" });
+		await new Promise((r) => setTimeout(r, 200));
+		const sessions = await run.driver.listSessions(run.driver.snapshot().acp ? path.dirname(run._logPath) : "");
+		assert.ok(sessions.length > 0);
+		const requests = sentRequests(run._logPath);
+		const promptIndex = requests.findIndex((r) => r.method === "session/prompt");
+		const listIndex = requests.findIndex((r) => r.method === "session/list");
+		assert.ok(promptIndex >= 0 && listIndex > promptIndex);
+		assert.equal((await run.handle.outcome).status, "OK");
+	}, 15_000);
 });

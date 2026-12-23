@@ -668,3 +668,91 @@ describe("stream-json driver isolated home", () => {
 		}
 	});
 });
+
+describe("stream-json driver NotificationTimeoutSeconds idle stretch (issue #64)", () => {
+	test("native run_command stretches idle guard while call_mcp_tool does not", async () => {
+		process.env.PATH = `${FAKE_BIN_DIR}:${process.env.PATH}`;
+		const driver = new StreamDriver();
+		try {
+			const nativeHandle = await driver.run({
+				prompt: "NOTIF-STRETCH",
+				cwd: process.cwd(),
+				model: "gemini-3.8-flash",
+				mode: "accept-edits",
+				skipPermissions: true,
+				timeoutMin: 0,
+				inactivityMin: 0.005, // 300ms base idle guard
+			});
+			const nativeOutcome = await nativeHandle.outcome;
+			assert.equal(nativeOutcome.status, "OK");
+			assert.match(nativeOutcome.response, /NOTIF-DONE/);
+
+			const mcpHandle = await driver.run({
+				prompt: "NOTIF-MCP",
+				cwd: process.cwd(),
+				model: "gemini-3.8-flash",
+				mode: "accept-edits",
+				skipPermissions: true,
+				timeoutMin: 0,
+				inactivityMin: 0.005,
+			});
+			const mcpOutcome = await mcpHandle.outcome;
+			assert.equal(mcpOutcome.status, "ERROR");
+			assert.equal(mcpOutcome.deadline, "stall");
+		} finally {
+			await driver.close("shutdown");
+		}
+	}, 15_000);
+});
+
+describe("stream-json driver queue abort and FIFO", () => {
+	test("an aborted queued run rejects immediately, never dispatches, and preserves order", async () => {
+		process.env.PATH = `${FAKE_BIN_DIR}:${process.env.PATH}`;
+		const driver = new StreamDriver();
+		const aCtl = new AbortController();
+		const bCtl = new AbortController();
+		const cCtl = new AbortController();
+		try {
+			const base = {
+				cwd: process.cwd(),
+				model: "gemini-3.8-flash",
+				mode: "accept-edits" as const,
+				skipPermissions: true,
+				timeoutMin: 5,
+				inactivityMin: 5,
+			};
+			const hA = await driver.run({ ...base, prompt: "QUEUE-SLOW", signal: aCtl.signal });
+			const bPromise = driver.run({ ...base, prompt: "QUEUE-BLOCKED", signal: bCtl.signal });
+			await new Promise((r) => setTimeout(r, 30));
+			const abortAt = Date.now();
+			bCtl.abort();
+			await assert.rejects(bPromise, /aborted before start/);
+			assert.ok(Date.now() - abortAt < 200, "queued abort must reject without waiting for the active turn");
+
+			let aSettled = false;
+			const aOutcomePromise = hA.outcome.then((outcome) => {
+				aSettled = true;
+				return outcome;
+			});
+			const cPromise = driver.run({ ...base, prompt: "QUEUE-FAST", signal: cCtl.signal });
+			const race = await Promise.race([
+				cPromise.then(() => "resolved" as const),
+				new Promise<"pending">((r) => setTimeout(() => r("pending"), 50)),
+			]);
+			assert.equal(race, "pending", "C must wait behind A");
+
+			const aOutcome = await aOutcomePromise;
+			assert.equal(aOutcome.status, "OK");
+			const hC = await cPromise;
+			assert.equal(aSettled, true);
+			const cOutcome = await hC.outcome;
+			assert.equal(cOutcome.status, "OK");
+			assert.equal(cOutcome.response, "C-DONE");
+		} finally {
+			aCtl.abort();
+			bCtl.abort();
+			cCtl.abort();
+			await driver.close("shutdown").catch(() => {});
+		}
+	}, 15_000);
+});

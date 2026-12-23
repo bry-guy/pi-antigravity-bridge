@@ -31,7 +31,13 @@ import {
 	SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/sdk/types.js";
 import { GATED_AGY_TOOL_SET } from "./approval-hook.js";
+import type { McpToolDef } from "./bridge-catalog.js";
 import { bridgeDir } from "./config.js";
+import {
+	inspectToolArguments,
+	missingArgumentsError,
+	normalizeToolArguments,
+} from "./tool-args.js";
 
 /** Tools we do NOT expose to agy: it would just error (the provider is already
  *  antigravity, so the tool's own guard refuses; advertising it is noise). */
@@ -103,7 +109,7 @@ export interface McpStartResult {
  *  toolResult on the next stream call. Fail-closed: the provider enforces a
  *  480s timeout and rejects when no agy turn is active. */
 export interface McpBridgeDeps {
-	listTools(): Array<{ name: string; description: string; inputSchema: object }>;
+	listTools(): McpToolDef[];
 	onToolCall(
 		callId: string,
 		name: string,
@@ -319,13 +325,25 @@ export async function startMcpServer(
 		if (meta && meta.progressToken !== undefined) {
 			log("progress-token", { name, token: String(meta.progressToken) });
 		}
+		const rawArgs = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
+		const schema = surface.listTools().find((tool) => tool.name === name)?.inputSchema;
+		const normalized = normalizeToolArguments(schema, rawArgs);
+		const { missing } = inspectToolArguments(schema, normalized.arguments);
+		if (missing.length > 0) {
+			const msg = missingArgumentsError(name, schema, missing);
+			log("call-tool-missing-args", { name, missing });
+			return { content: [{ type: "text", text: `Error: ${msg}` }], isError: true };
+		}
+		if (normalized.renamed.length > 0) {
+			log("call-tool-renamed-args", { name, renamed: normalized.renamed });
+		}
 		const callId = crypto.randomUUID();
 		log("call-tool", { name, callId });
 		try {
 			const r = await surface.onToolCall(
 				callId,
 				name,
-				(args && typeof args === "object" ? args : {}) as Record<string, unknown>,
+				normalized.arguments,
 				signal ?? new AbortController().signal,
 			);
 			const content =

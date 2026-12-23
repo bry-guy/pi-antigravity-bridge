@@ -33,10 +33,11 @@ test("engine defaults to acp (stream-json is the fallback)", () => {
 	try {
 		const c = loadConfig(p);
 		assert.equal(c.engine, "acp");
-		assert.deepEqual(Object.keys(c.acp), ["usageEstimate", "sessionTimeoutMs", "sessionRetryOnTimeout", "digestMaxChars", "leanAgentOptIn"]);
+		assert.deepEqual(Object.keys(c.acp), ["usageEstimate", "sessionTimeoutMs", "sessionRetryOnTimeout", "digestMaxChars", "leanAgentOptIn", "elicitation"]);
 		assert.equal(c.acp.sessionTimeoutMs, 20_000);
 		assert.equal(c.acp.sessionRetryOnTimeout, false);
 		assert.equal(c.acp.digestMaxChars, 24_000);
+		assert.equal(c.acp.elicitation, false);
 	} finally {
 		rm(p);
 	}
@@ -201,6 +202,29 @@ test("removeLegacyAcpBin writes through a symlinked config instead of replacing 
 		assert.equal(removeLegacyAcpBin(link), false);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("acp.elicitation defaults off, round-trips, and accepts AGY_ACP_ELICITATION", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_ACP_ELICITATION;
+	try {
+		delete process.env.AGY_ACP_ELICITATION;
+		assert.equal(loadConfig(p).acp.elicitation, false);
+		saveConfig({ acp: { elicitation: true } }, p);
+		assert.equal(loadConfig(p).acp.elicitation, true);
+		process.env.AGY_ACP_ELICITATION = "0";
+		assert.equal(loadConfig(p).acp.elicitation, false);
+		process.env.AGY_ACP_ELICITATION = "on";
+		assert.equal(loadConfig(p).acp.elicitation, true);
+		process.env.AGY_ACP_ELICITATION = "junk";
+		const c = loadConfig(p);
+		assert.equal(c.acp.elicitation, false);
+		assert.ok(c.parseWarnings?.some((w) => w.includes("AGY_ACP_ELICITATION")));
+	} finally {
+		if (prev === undefined) delete process.env.AGY_ACP_ELICITATION;
+		else process.env.AGY_ACP_ELICITATION = prev;
+		rm(p);
 	}
 });
 
@@ -519,6 +543,89 @@ test("acp.leanAgentOptIn defaults to false; file and AGY_ACP_LEAN_AGENT_OPT_IN o
 	} finally {
 		if (prev === undefined) delete process.env.AGY_ACP_LEAN_AGENT_OPT_IN;
 		else process.env.AGY_ACP_LEAN_AGENT_OPT_IN = prev;
+		rm(p);
+	}
+});
+
+test("pollHandoffAfter, escalateLongToolsMs, and escalatedTimeoutMs parse, clamp, warn, and respect env overrides", () => {
+	const p = tmpConfig();
+	const prevHandoff = process.env.AGY_POLL_HANDOFF_AFTER;
+	const prevLong = process.env.AGY_ESCALATE_LONG_TOOLS_MS;
+	const prevTtl = process.env.AGY_ESCALATED_TIMEOUT_MS;
+	delete process.env.AGY_POLL_HANDOFF_AFTER;
+	delete process.env.AGY_ESCALATE_LONG_TOOLS_MS;
+	delete process.env.AGY_ESCALATED_TIMEOUT_MS;
+	try {
+		const defaults = loadConfig(p);
+		assert.equal(defaults.pollHandoffAfter, 3);
+		assert.equal(defaults.escalateLongToolsMs, 120_000);
+		assert.equal(defaults.escalatedTimeoutMs, 1_800_000);
+		assert.equal(defaults.parseWarnings, undefined);
+
+		fs.writeFileSync(p, JSON.stringify({
+			pollHandoffAfter: 0,
+			escalateLongToolsMs: 150_000,
+			escalatedTimeoutMs: 3_600_000,
+		}));
+		const valid = loadConfig(p);
+		assert.equal(valid.pollHandoffAfter, 0);
+		assert.equal(valid.escalateLongToolsMs, 150_000);
+		assert.equal(valid.escalatedTimeoutMs, 3_600_000);
+		assert.equal(valid.parseWarnings, undefined);
+
+		// Out-of-range values fall back to defaults and emit parseWarnings.
+		fs.writeFileSync(p, JSON.stringify({
+			pollHandoffAfter: -1,
+			escalateLongToolsMs: 180_000,
+			escalatedTimeoutMs: 1000,
+		}));
+		const bad = loadConfig(p);
+		assert.equal(bad.pollHandoffAfter, 3);
+		assert.equal(bad.escalateLongToolsMs, 120_000);
+		assert.equal(bad.escalatedTimeoutMs, 1_800_000);
+		assert.equal(bad.parseWarnings?.length, 3);
+
+		// Env overrides win over the file.
+		process.env.AGY_POLL_HANDOFF_AFTER = "1";
+		process.env.AGY_ESCALATE_LONG_TOOLS_MS = "90000";
+		process.env.AGY_ESCALATED_TIMEOUT_MS = "7200000";
+		const envCfg = loadConfig(p);
+		assert.equal(envCfg.pollHandoffAfter, 1);
+		assert.equal(envCfg.escalateLongToolsMs, 90_000);
+		assert.equal(envCfg.escalatedTimeoutMs, 7_200_000);
+		assert.equal(envCfg.parseWarnings, undefined);
+
+		// Empty/whitespace env vars do not shadow valid file values.
+		fs.writeFileSync(p, JSON.stringify({
+			pollHandoffAfter: 2,
+			escalateLongToolsMs: 60_000,
+			escalatedTimeoutMs: 900_000,
+		}));
+		process.env.AGY_POLL_HANDOFF_AFTER = "   ";
+		process.env.AGY_ESCALATE_LONG_TOOLS_MS = "";
+		process.env.AGY_ESCALATED_TIMEOUT_MS = "";
+		const emptyEnvCfg = loadConfig(p);
+		assert.equal(emptyEnvCfg.pollHandoffAfter, 2);
+		assert.equal(emptyEnvCfg.escalateLongToolsMs, 60_000);
+		assert.equal(emptyEnvCfg.escalatedTimeoutMs, 900_000);
+		assert.equal(emptyEnvCfg.parseWarnings, undefined);
+
+		// Invalid env values (including scientific/hex notation) warn and fall back to defaults.
+		process.env.AGY_POLL_HANDOFF_AFTER = "abc";
+		process.env.AGY_ESCALATE_LONG_TOOLS_MS = "1e4";
+		process.env.AGY_ESCALATED_TIMEOUT_MS = "0x10000";
+		const badEnvCfg = loadConfig(p);
+		assert.equal(badEnvCfg.pollHandoffAfter, 3);
+		assert.equal(badEnvCfg.escalateLongToolsMs, 120_000);
+		assert.equal(badEnvCfg.escalatedTimeoutMs, 1_800_000);
+		assert.equal(badEnvCfg.parseWarnings?.length, 3);
+	} finally {
+		if (prevHandoff === undefined) delete process.env.AGY_POLL_HANDOFF_AFTER;
+		else process.env.AGY_POLL_HANDOFF_AFTER = prevHandoff;
+		if (prevLong === undefined) delete process.env.AGY_ESCALATE_LONG_TOOLS_MS;
+		else process.env.AGY_ESCALATE_LONG_TOOLS_MS = prevLong;
+		if (prevTtl === undefined) delete process.env.AGY_ESCALATED_TIMEOUT_MS;
+		else process.env.AGY_ESCALATED_TIMEOUT_MS = prevTtl;
 		rm(p);
 	}
 });

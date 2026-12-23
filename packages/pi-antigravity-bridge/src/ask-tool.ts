@@ -28,6 +28,7 @@ import {
 	buildTimeBudgetNotice,
 	createStopHandler,
 	createWakeSender,
+	createKillTree,
 	MAX_TIMEOUT_MINUTES,
 	CONVERSATIONS_DIR,
 	CONV_ID_RE,
@@ -47,6 +48,8 @@ import { gateHooksStaged } from "./approval-hook.js";
 import { bridgeMcpConfigDir } from "./mcp-server.js";
 import { redactText } from "./redact.js";
 import { acquireBridgeSuppression } from "./mcp-registration.js";
+import { agySpawnDetached } from "./agy-spawn.js";
+import { withLoopbackNoProxy } from "./proxy-env.js";
 import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.js";
 import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.js";
 
@@ -72,7 +75,6 @@ THINKING LEVEL (params: thinking, effort - SYNONYMS for one knob):
 // Delegations legitimately run long (research, review, analysis); a short
 // default kills the run mid-task and the caller re-pays the whole prompt.
 const DEFAULT_TIMEOUT_MIN = 30;
-const GRACE_AFTER_TIMEOUT_MS = 5000;
 const STATUS_INTERVAL_MS = 1000;
 const STATUS_TAIL_CHARS = 160;
 
@@ -251,9 +253,10 @@ async function runAgyProcess(o: {
 				cwd: o.cwd,
 				stdio: ["ignore", "pipe", "pipe"],
 				shell: false,
-				detached: true,
+				detached: agySpawnDetached,
 				// win32: prevent conhost flash in console-less hosts (issue #42, @JsonSong89).
 				windowsHide: true,
+				env: withLoopbackNoProxy(process.env),
 			});
 			proc.stdout?.setEncoding("utf8");
 			proc.stderr?.setEncoding("utf8");
@@ -285,27 +288,11 @@ async function runAgyProcess(o: {
 				});
 			}
 
-			let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
 			let watchdog: ReturnType<typeof setTimeout> | undefined;
 			let settled = false;
 			let timedOut = false;
-
-			const killTree = () => {
-				try {
-					if (proc.pid) process.kill(-proc.pid, "SIGTERM");
-				} catch {
-					/* process group already gone */
-				}
-				if (!sigkillTimer) {
-					sigkillTimer = setTimeout(() => {
-						try {
-							if (proc.pid) process.kill(-proc.pid, "SIGKILL");
-						} catch {
-							/* give up */
-						}
-					}, GRACE_AFTER_TIMEOUT_MS);
-				}
-			};
+			const killHandle = createKillTree(proc);
+			const killTree = () => killHandle.kill();
 
 			// Hand the tree-kill switch to the background registry before the
 			// watchdog arms, so /agy-stop can land the moment the run exists.
@@ -313,7 +300,7 @@ async function runAgyProcess(o: {
 
 			const cleanup = () => {
 				if (watchdog) clearTimeout(watchdog);
-				if (sigkillTimer) clearTimeout(sigkillTimer);
+				killHandle.dispose();
 				if (o.signal) o.signal.removeEventListener("abort", onAbort);
 				releaseBridge();
 				o.onClose?.();
@@ -446,6 +433,7 @@ export async function registerAskAntigravityTool(
 	 *  prompt text. Level matches DailyLogger: debug is the AGY_DEBUG-only
 	 *  verbose tier; info/warn/error always land. */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void,
+	getGateUnavailable?: () => string | undefined,
 ): Promise<void> {
 	// Orphan sweep for the plan-mode reviewer agents (SIGKILL can skip the
 	// run's finally): same pid-marker doctrine as the web delegates.
@@ -674,7 +662,7 @@ export async function registerAskAntigravityTool(
 			model: Type.Optional(
 				Type.String({
 					description:
-						"Model alias or exact id. Omit for the configured default (gemini-4-hydrogen, fast all-rounder). Gemini 4 lines: 'gemini-4-hydrogen' (default), 'gemini-4-neon' (more capable), 'gemini-4-carbon' (most capable). Tier via suffix: 'gemini-4-carbon-high'. Legacy 'flash'/'pro' resolve to the deprecated 3.x era.",
+						"Model alias or exact id. Omit for the configured default (gemini-helium, fast all-rounder). Gemini lines: 'gemini-helium' (default), 'gemini-4-hydrogen' (previous line), 'gemini-4-neon' (more capable), 'gemini-4-carbon' (most capable). Tier via suffix: 'gemini-helium-xhigh'. Legacy 'flash'/'pro' resolve to the deprecated 3.x era.",
 				}),
 			),
 			thinking: Type.Optional(
@@ -833,12 +821,16 @@ export async function registerAskAntigravityTool(
 			// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
 			const gateWanted =
 				resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
-			if (gateWanted && !gateHooksStaged()) {
+			const gateProblem = getGateUnavailable?.();
+			if (gateWanted && (gateProblem || !gateHooksStaged())) {
+				const detail = gateProblem
+					? `${gateProblem}. Check /agy doctor; if the problem persists, set approvals.gateMode to off.`
+					: "Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.";
 				return {
 					content: [
 						{
 							type: "text",
-							text: "Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.",
+							text: `Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. ${detail}`,
 						},
 					],
 					details: emptyDetails(),
