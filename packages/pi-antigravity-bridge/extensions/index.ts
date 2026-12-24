@@ -1041,6 +1041,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						return workerStreamSimple(model, context, options);
 					}
 				: undefined,
+		ephemeralWorkerStreamSimple:
+			engine === "acp"
+				? (model, context, options) => {
+						if (!workerMcpRoute) return undefined;
+						if (workerAcpDriver.activeHandle === null) activeWorkerTools = [];
+						return workerStreamSimple(model, context, options);
+					}
+				: undefined,
 		catalogHasTool: (name) => getBridgeTools().some((tool) => tool.name === name),
 		engine,
 		leanAgent,

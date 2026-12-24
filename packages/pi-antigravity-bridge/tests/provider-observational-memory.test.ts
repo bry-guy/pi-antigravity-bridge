@@ -29,6 +29,7 @@ import {
 	createStreamSimple,
 	hasCallerScopedTools,
 	isAllowedCallerScopedPermission,
+	isEphemeralSideCall,
 	isObservationalMemoryContext,
 	_resetObservationalMemoryWarnedForTesting,
 } from "../src/provider.js";
@@ -451,5 +452,93 @@ describe("Observational Memory short-circuit guard", () => {
 			isAllowedCallerScopedPermission({ kind: "execute", name: "run_command", title: "Run ls" }, tools),
 			false,
 		);
+	});
+
+	it("routes tool-less ephemeral side calls (cacheRetention: 'none') to ephemeralWorkerStreamSimple without touching main driver", async () => {
+		const plainContext = normalizeContext({
+			messages: [{ role: "user", content: "Summarize this tool call in 10 words.", timestamp: Date.now() }],
+		});
+		assert.equal(isEphemeralSideCall(plainContext, { cacheRetention: "none" }), true);
+		assert.equal(isEphemeralSideCall(plainContext, undefined), false);
+		assert.equal(
+			isEphemeralSideCall(
+				normalizeContext({
+					messages: [
+						{
+							role: "system",
+							content: "sys",
+							timestamp: Date.now(),
+							toolsAdded: [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }],
+						},
+						{ role: "user", content: "hi", timestamp: Date.now() },
+					],
+				}),
+				{ cacheRetention: "none" },
+			),
+			false,
+		);
+
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ephemeral-worker-"));
+		const store = new SessionStore(path.join(tmpDir, "sessions.json"));
+		const mainSeen = { calls: 0 };
+		const workerRequests: DriverTurnRequest[] = [];
+		const mainDriver = {
+			activeHandle: { id: "main-active" },
+			run() {
+				mainSeen.calls++;
+				throw new Error("Main driver must not be called for ephemeral side calls");
+			},
+			async close() {},
+		};
+		const workerDriver = {
+			get activeHandle() {
+				return null;
+			},
+			async run(req: DriverTurnRequest) {
+				workerRequests.push(req);
+				let emitted = false;
+				return {
+					id: "ephemeral-worker-1",
+					outcome: Promise.resolve({
+						status: "OK" as const,
+						response: "Checking sync adapter",
+						conversationId: "ephemeral-conv-1",
+						finished: true,
+						aborted: false,
+					}),
+					next: async (): Promise<DriverActivity | null> => {
+						if (emitted) return null;
+						emitted = true;
+						return { type: "text", delta: "Checking sync adapter" };
+					},
+					pushExternal: () => {},
+				};
+			},
+			async close() {},
+		} as unknown as TurnDriver;
+		const workerRoundTrips = new ToolRoundTrips(workerDriver, undefined, { escalateAfterMs: 0 });
+		const workerStreamSimple = createStreamSimple({
+			entries: [],
+			store,
+			acpDriver: workerDriver,
+			roundTrips: workerRoundTrips,
+			engine: "acp",
+			callerScopedWorker: true,
+		});
+		const streamSimple = createStreamSimple({
+			entries: [],
+			store,
+			acpDriver: mainDriver as any,
+			roundTrips: new ToolRoundTrips(mainDriver as any),
+			engine: "acp",
+			ephemeralWorkerStreamSimple: (m, ctx, opts) => workerStreamSimple(m, ctx, opts),
+		});
+
+		const result = await streamSimple(model, plainContext, { cacheRetention: "none" }).result();
+		assert.equal(mainSeen.calls, 0);
+		assert.equal(workerRequests.length, 1);
+		assert.equal(result.stopReason, "stop");
+		const textBlock = result.content.find((b) => b.type === "text") as { text: string } | undefined;
+		assert.equal(textBlock?.text, "Checking sync adapter");
 	});
 });

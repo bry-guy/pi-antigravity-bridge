@@ -95,6 +95,20 @@ export function hasCallerScopedTools(
 	return currentTools.some((t) => OM_WORKER_TOOL_NAMES.has(t.name));
 }
 
+/** Detect an ephemeral, tool-less side-model call (e.g. pi-summarize or
+ *  compaction/branch summarization) that can run on the isolated ACP worker
+ *  lane without queueing behind or preempting an active main-session turn. */
+export function isEphemeralSideCall(
+	context: TranscriptContext,
+	options?: SimpleStreamOptions,
+): boolean {
+	if (options?.cacheRetention !== "none" && options?.disableContinuation !== true) return false;
+	if (Array.isArray((context as { tools?: unknown }).tools) && ((context as { tools?: unknown[] }).tools?.length ?? 0) > 0) {
+		return false;
+	}
+	return getCurrentTools(context.messages).length === 0;
+}
+
 /** Match an ACP permission request against the active caller-scoped MCP tool
  *  list. Native agy 1.5.30+ titles MCP prompts as `"MCP Tool <name>"` while
  *  older builds prefix `"mcp_pi-bridge_<name>"` / `"Run mcp_pi-bridge_<name>"`.
@@ -905,6 +919,13 @@ export interface StreamSimpleDeps {
 	 *  and the turn declares caller-scoped tools, streamSimple delegates here
 	 *  instead of short-circuiting. */
 	callerScopedStreamSimple?: (
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: SimpleStreamOptions,
+	) => AssistantMessageEventStream | undefined;
+	/** Isolated worker lane for ephemeral tool-less side-model calls (ACP only,
+	 *  e.g. pi-summarize). Runs concurrently with active main-session turns. */
+	ephemeralWorkerStreamSimple?: (
 		model: Model<Api>,
 		context: TranscriptContext,
 		options?: SimpleStreamOptions,
@@ -2164,7 +2185,7 @@ async function runTurnDriver(
 		Boolean(deps.callerScopedWorker) ||
 		options?.cacheRetention === "none" ||
 		options?.disableContinuation === true;
-	if (options?.cacheRetention === "none" && !options.signal?.aborted) {
+	if (!deps.callerScopedWorker && options?.cacheRetention === "none" && !options.signal?.aborted) {
 		await preemptParkedTurnForEphemeral(deps.driver, deps.roundTrips, { log: deps.log });
 	}
 	const existing = ephemeral ? null : store.get(key);
@@ -3535,6 +3556,11 @@ export function createStreamSimple(
 			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
 			finalize(stream, blocks, "stop");
 			return stream;
+		}
+
+		if (!deps.callerScopedWorker && isEphemeralSideCall(context, options)) {
+			const delegated = deps.ephemeralWorkerStreamSimple?.(model, context, options);
+			if (delegated) return delegated;
 		}
 
 		// Issue #61: a live quota-reset memo fails the attempt before any agy
