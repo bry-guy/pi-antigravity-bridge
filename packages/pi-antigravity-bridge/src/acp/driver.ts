@@ -31,8 +31,8 @@ import { raceQueuedRun } from "../turn-queue.ts";
 import { removeStagedAgyHome } from "./home.ts";
 import { estimateTokens, synthesizeUsage } from "./usage-estimate.ts";
 import {
+	asyncToolStretchUntilMs,
 	effectiveIdleTimeoutMs,
-	notificationStretchUntilMs,
 	type AgyUsage,
 	type DriverActivity,
 	type DriverSnapshot,
@@ -142,8 +142,10 @@ interface ActiveTurn {
 	overallTimer?: ReturnType<typeof setTimeout>;
 	idleTimer?: ReturnType<typeof setTimeout>;
 	/** Absolute deadline until which idleTimeoutMin is stretched for a native
-	 *  `run_command` waiting on `NotificationTimeoutSeconds` (issue #64). */
+	 *  async tool (`run_command`, `invoke_subagent`, `run_workflow`, `schedule`,
+	 *  `swarm`). */
 	idleStretchUntilMs?: number;
+	idleStretchArmedAtMs?: number;
 	/** toolCallId → tool name + args + optional native diff (diff rides on
 	 *  the pending tool_call frame; updates don't repeat it). */
 	toolCalls: Map<string, { name: string; args: Record<string, unknown>; diff?: AcpEditDiff; mcpServer?: string; startedAt: number }>;
@@ -619,6 +621,7 @@ export class AcpDriver implements TurnDriver {
 			case "text": {
 				const emit = turn.response.append(mapped.delta);
 				if (emit) {
+					this.#maybeClearPostWakeupStretch(turn);
 					turn.textDeltas += 1;
 					turn.textTokens += estimateTokens(emit);
 					turn.toolBatchOpen = false;
@@ -629,6 +632,7 @@ export class AcpDriver implements TurnDriver {
 			}
 			case "thought": {
 				if (!mapped.delta) return;
+				this.#maybeClearPostWakeupStretch(turn);
 				turn.thoughtDeltas += 1;
 				turn.thoughtTokens += estimateTokens(mapped.delta);
 				turn.toolBatchOpen = false;
@@ -656,12 +660,17 @@ export class AcpDriver implements TurnDriver {
 				}
 				const entry = { name: mapped.name, args: mapped.args, diff: mapped.diff, mcpServer: mapped.mcpServer, startedAt: this.#nowMs() };
 				turn.toolCalls.set(mapped.toolCallId, entry);
-				if (!mapped.mcpServer) {
-					const stretchUntil = notificationStretchUntilMs(mapped.args, this.#nowMs());
-					if (stretchUntil !== undefined) {
-						turn.idleStretchUntilMs = Math.max(turn.idleStretchUntilMs ?? 0, stretchUntil);
-						this.#armIdle(turn);
-					}
+				const stretchUntil = !mapped.mcpServer ? asyncToolStretchUntilMs(mapped.name, mapped.args, this.#nowMs()) : undefined;
+				if (stretchUntil !== undefined) {
+					turn.idleStretchUntilMs = Math.max(turn.idleStretchUntilMs ?? 0, stretchUntil);
+					turn.idleStretchArmedAtMs = this.#nowMs();
+					this.#armIdle(turn);
+				} else if (turn.idleStretchUntilMs !== undefined) {
+					// A subsequent non-stretched tool call means the prior async wait has
+					// already settled and normal turn progress resumed.
+					turn.idleStretchUntilMs = undefined;
+					turn.idleStretchArmedAtMs = undefined;
+					this.#armIdle(turn);
 				}
 				this.#emit(turn, { type: "tool_start", name: mapped.name, args: mapped.args, mcpServer: mapped.mcpServer, toolCallId: mapped.toolCallId });
 				return;
@@ -702,6 +711,11 @@ export class AcpDriver implements TurnDriver {
 				if (!(mapped.mcpServer ?? entry?.mcpServer)) {
 					turn.sawToolError = true;
 					turn.lastToolError = { name, message: mapped.message };
+					if (turn.toolCalls.size === 0 && turn.idleStretchUntilMs !== undefined) {
+						turn.idleStretchUntilMs = undefined;
+						turn.idleStretchArmedAtMs = undefined;
+						this.#armIdle(turn);
+					}
 				}
 				const durationSeconds = entry ? Math.max(0, (this.#nowMs() - entry.startedAt) / 1000) : undefined;
 				this.#emit(turn, { type: "tool_error", name, args: entry?.args, message: mapped.message, exitCode: mapped.exitCode, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId, durationSeconds });
@@ -1010,6 +1024,21 @@ export class AcpDriver implements TurnDriver {
 		this.#startOverallTimer(turn, remaining);
 	}
 
+	/** Clear an active idle stretch once post-wakeup model generation resumes,
+	 *  without stripping it during the immediate "waiting..." text emitted right
+	 *  after an async tool launch (issue #64). */
+	#maybeClearPostWakeupStretch(turn: ActiveTurn): void {
+		if (turn.idleStretchUntilMs === undefined) return;
+		const baseIdleMs = this.#idleBudgetMs(turn);
+		if (baseIdleMs <= 0) return;
+		const armedAt = turn.idleStretchArmedAtMs ?? 0;
+		if (this.#nowMs() - armedAt >= baseIdleMs) {
+			turn.idleStretchUntilMs = undefined;
+			turn.idleStretchArmedAtMs = undefined;
+			this.#armIdle(turn);
+		}
+	}
+
 	#armIdle(turn: ActiveTurn): void {
 		if (turn.idleTimer) clearTimeout(turn.idleTimer);
 		if (turn.parks > 0) return; // parked: idle timer resumes on unpark
@@ -1022,7 +1051,7 @@ export class AcpDriver implements TurnDriver {
 			this.#log("stall", { sessionId: turn.sessionId });
 			this.#conn?.abortAll("idle stall");
 			this.#conn?.kill();
-			this.#failTurn(turn, `ACP stalled for ${Math.max(1, Math.round(idleMs / 60_000))}m with no output`);
+			this.#failTurn(turn, `ACP stalled for ${Math.max(1, Math.round(idleMs / 60_000))}m with no output`, { stalled: true });
 		}, idleMs);
 	}
 
@@ -1084,7 +1113,7 @@ export class AcpDriver implements TurnDriver {
 		}
 	}
 
-	#failTurn(turn: ActiveTurn, message: string): void {
+	#failTurn(turn: ActiveTurn, message: string, opts?: { stalled?: boolean }): void {
 		this.#settle(turn, {
 			conversationId: turn.sessionId,
 			status: "ERROR",
@@ -1092,6 +1121,7 @@ export class AcpDriver implements TurnDriver {
 			error: message,
 			finished: true,
 			aborted: turn.aborted,
+			...(opts?.stalled ? { stalled: true } : {}),
 		});
 	}
 

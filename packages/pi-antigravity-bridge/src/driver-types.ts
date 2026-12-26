@@ -139,6 +139,9 @@ export interface TurnOutcome {
 	 *  guard (not a user abort, not a process crash). With sawResult false on
 	 *  a resumed conversation this marks the conversation as poisoned. */
 	deadline?: "timeout" | "stall";
+	/** True when the turn was killed by the driver's inactivity stall guard
+	 *  (not a user abort, not an overall turn timeout). */
+	stalled?: boolean;
 	/** ACP provenance, populated in #settle from the turn flags (??=) so
 	 *  every path - failTurn, connection exit, abort - carries them. The
 	 *  weaker meaning is documented: attempted = the driver invoked the
@@ -217,6 +220,7 @@ export interface TurnDriver {
 // huge timeout from disabling the stall guard indefinitely.
 const NOTIFICATION_GRACE_MS = 30_000;
 const MAX_NOTIFICATION_STRETCH_MS = 30 * 60_000;
+export const ASYNC_DELEGATION_STRETCH_MS = 15 * 60_000 + NOTIFICATION_GRACE_MS;
 
 /** Stretch deadline (epoch ms) when a native `run_command` schedules a
  *  `NotificationTimeoutSeconds` background wakeup, or undefined when the
@@ -229,6 +233,34 @@ export function notificationStretchUntilMs(
 	if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
 	const stretchMs = Math.min(raw * 1000 + NOTIFICATION_GRACE_MS, MAX_NOTIFICATION_STRETCH_MS);
 	return nowMs + stretchMs;
+}
+
+/** Stretch deadline (epoch ms) for native tools that can legitimately leave
+ *  the parent ACP stream silent while awaiting an async wakeup:
+ *  - `run_command` (or any native tool) with `NotificationTimeoutSeconds > 0`
+ *  - `schedule` one-shot timers (`DurationSeconds > 0`, never `CronExpression`)
+ *  - `invoke_subagent`, `run_workflow`, and `swarm` (`action === "add"`) */
+export function asyncToolStretchUntilMs(
+	name: string,
+	args: Record<string, unknown>,
+	nowMs: number,
+): number | undefined {
+	const notif = notificationStretchUntilMs(args, nowMs);
+	if (notif !== undefined) return notif;
+	if (name === "schedule") {
+		if (typeof args.CronExpression === "string" && args.CronExpression.trim()) return undefined;
+		const raw = args.DurationSeconds;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+		const stretchMs = Math.min(raw * 1000 + NOTIFICATION_GRACE_MS, MAX_NOTIFICATION_STRETCH_MS);
+		return nowMs + stretchMs;
+	}
+	if (name === "invoke_subagent" || name === "run_workflow") {
+		return nowMs + ASYNC_DELEGATION_STRETCH_MS;
+	}
+	if (name === "swarm" && args.action === "add") {
+		return nowMs + ASYNC_DELEGATION_STRETCH_MS;
+	}
+	return undefined;
 }
 
 /** Effective idle timeout (ms), honoring any active notification stretch

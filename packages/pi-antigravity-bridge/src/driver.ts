@@ -27,8 +27,8 @@ import { raceQueuedRun } from "./turn-queue.ts";
 import { withLoopbackNoProxy } from "./proxy-env.ts";
 import { StreamSanitizer, sanitizeSystemMessage } from "./stream-sanitizer.ts";
 import {
+	asyncToolStretchUntilMs,
 	effectiveIdleTimeoutMs,
-	notificationStretchUntilMs,
 	type AgyUsage,
 	type DriverActivity,
 	type DriverProfile,
@@ -654,7 +654,7 @@ export class StreamDriver implements TurnDriver {
 						const stepId = s.step_index;
 						const alreadyStretched = stepId !== undefined && turn.stretchedStepIds?.has(stepId);
 						if (!alreadyStretched && !name.startsWith("mcp_") && name !== "call_mcp_tool") {
-							const stretchUntil = notificationStretchUntilMs(args, Date.now());
+							const stretchUntil = asyncToolStretchUntilMs(name, args, Date.now());
 							if (stretchUntil !== undefined) {
 								if (stepId !== undefined) (turn.stretchedStepIds ??= new Set()).add(stepId);
 								turn.idleStretchUntilMs = Math.max(turn.idleStretchUntilMs ?? 0, stretchUntil);

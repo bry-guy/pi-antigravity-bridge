@@ -28,7 +28,6 @@ import {
 	type Message,
 	type Model,
 	type SimpleStreamOptions,
-	type ThinkingLevel,
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
@@ -62,7 +61,8 @@ import { carrierScrubInfo, stageSyspromptAgent } from "./sysprompt-agent.ts";
 import { buildImageNote, stagePromptImages } from "./prompt-images.ts";
 import { FAIL_REASON_AGENT_END, preemptParkedTurnForEphemeral } from "./compaction-preempt.ts";
 
-const DEFAULT_TIMEOUT_MIN = 10;
+export const STALL_RECOVERY_PROMPT =
+	"[Recovery: previous response stream stalled before output. Continue from current conversation state without repeating completed actions.]";
 
 /** Warned once per process: config.agent set while the system prompt needs
  *  the staged carrier agent (issue #2 inline-block fallback). */
@@ -3148,7 +3148,7 @@ async function runTurnDriver(
 			if (consumeActivity(stream, blocks, activity, diffCtx, cwd, feats) === "parked") return "parked";
 		}
 	};
-	if ((await drainTurn(handle)) === "parked") {
+	const persistParkedBinding = (): void => {
 		// A park proves agy got the prompt and is working in this conversation.
 		// Persist a first-turn binding now: otherwise a first-ever turn that
 		// parks and then dies (failed continuation, process restart) leaves no
@@ -3159,39 +3159,91 @@ async function runTurnDriver(
 		// re-runs without its carrier-agent profile. A bound ACP turn that
 		// shipped an update block also claims its hash here: the park proves
 		// the prompt reached the conversation (issue #45).
-		if (!ephemeral && !rotationGuardArmed()) {
-			const parkedConv = deps.driver.snapshot().conversationId;
-			if (parkedConv) {
-				if (syncTurn) {
-					// Sync persists the zeroed contract with the adopted binding;
-					// a rebuild that parked already carried the compaction summary
-					// as history, so the latch has no second consumer.
-					syncTurn.adoptBinding(parkedConv);
-					const rec = syncTurn.record();
-					if (rec.conversationId) store.set(key, { ...rec, conversationId: rec.conversationId, ...sysRecordFields(true) });
-					if (syncTurn.freshConversation) deps.pendingCompactionHandoff?.delete(key);
-				} else if (!existing) {
-					store.set(key, {
-						conversationId: parkedConv,
-						lastStepIdx: -1,
-						lastMessageCount: nextCount,
-						digestBoundary: nextBoundary,
-						digestSummaryId: settleSummaryId,
-						...sysRecordFields(true),
-					});
-					deps.pendingCompactionHandoff?.delete(key);
-					if (stagedAgentName) stagedAgentByConversation.set(parkedConv, stagedAgentName);
-				} else if (sysPlan?.ship === "update" && parkedConv === existing.conversationId) {
-					// A park proves the prompt reached the conversation: claim the
-					// update so the continuation settle never re-ships it.
-					store.set(key, { ...existing, conversationId: parkedConv, ...sysRecordFields(true) });
-				}
-			}
+		if (ephemeral || rotationGuardArmed()) return;
+		const parkedConv = deps.driver.snapshot().conversationId;
+		if (!parkedConv) return;
+		if (syncTurn) {
+			// Sync persists the zeroed contract with the adopted binding;
+			// a rebuild that parked already carried the compaction summary
+			// as history, so the latch has no second consumer.
+			syncTurn.adoptBinding(parkedConv);
+			const rec = syncTurn.record();
+			if (rec.conversationId) store.set(key, { ...rec, conversationId: rec.conversationId, ...sysRecordFields(true) });
+			if (syncTurn.freshConversation) deps.pendingCompactionHandoff?.delete(key);
+		} else if (!existing) {
+			store.set(key, {
+				conversationId: parkedConv,
+				lastStepIdx: -1,
+				lastMessageCount: nextCount,
+				digestBoundary: nextBoundary,
+				digestSummaryId: settleSummaryId,
+				...sysRecordFields(true),
+			});
+			deps.pendingCompactionHandoff?.delete(key);
+			if (stagedAgentName) stagedAgentByConversation.set(parkedConv, stagedAgentName);
+		} else if (sysPlan?.ship === "update" && parkedConv === existing.conversationId) {
+			// A park proves the prompt reached the conversation: claim the
+			// update so the continuation settle never re-ships it.
+			store.set(key, { ...existing, conversationId: parkedConv, ...sysRecordFields(true) });
 		}
+	};
+
+	if ((await drainTurn(handle)) === "parked") {
+		persistParkedBinding();
 		return;
 	}
 
 	let outcome = await handle.outcome;
+	// Single-retry recovery for upstream ACP SSE stream hangs: when agy stalls
+	// before emitting any visible text or toolCall in this invocation, recycle
+	// via a fresh driver.run on the bound conversationId (which runs
+	// session/load against agy's persisted transcript) and send a concise
+	// continuation prompt once. Never retry mid-text or after a toolCall, and
+	// never retry more than once per invocation.
+	const retryConv = outcome.conversationId ?? existing?.conversationId ?? null;
+	const hasVisibleOutput = blocks.partial.content.some((b) => b.type === "text" || b.type === "toolCall");
+	if (
+		engine === "acp" &&
+		outcome.status === "ERROR" &&
+		outcome.stalled === true &&
+		!outcome.aborted &&
+		!options?.signal?.aborted &&
+		retryConv &&
+		!hasVisibleOutput
+	) {
+		closeThinking(stream, blocks);
+		deps.log?.("turn-stall-retry", { conversationId: retryConv, fromReentry: isContinuation }, "warn");
+		try {
+			const retryHandle = await deps.driver.run({
+				cwd,
+				model: agyModel,
+				effort,
+				mode: config.mode,
+				skipPermissions: config.skipPermissions,
+				timeoutMin: config.turnTimeoutMin,
+				inactivityMin: config.inactivityTimeoutMin,
+				conversationId: retryConv,
+				prompt: STALL_RECOVERY_PROMPT,
+				agent: config.agent ?? stagedAgentByConversation.get(retryConv),
+				signal: options?.signal,
+			});
+			if ((await drainTurn(retryHandle)) === "parked") {
+				persistParkedBinding();
+				return;
+			}
+			outcome = await retryHandle.outcome;
+		} catch (err) {
+			if (options?.signal?.aborted) {
+				finalize(stream, blocks, "aborted", "Operation aborted");
+				return;
+			}
+			deps.log?.(
+				"turn-stall-retry-failed",
+				{ conversationId: retryConv, error: err instanceof Error ? err.message : String(err) },
+				"error",
+			);
+		}
+	}
 	// Issue #2 recovery paths. agy's stream-json prompt path silently drops an
 	// over-cap turn (SUCCESS, empty response, zero usage, NO model step) and a
 	// dropped turn leaves the conversation permanently unresponsive, so both
