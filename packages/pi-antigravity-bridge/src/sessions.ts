@@ -260,3 +260,9 @@ export class SessionStore {
 		return Object.keys(this.cache).length;
 	}
 }
+
+/** True for a side call whose id is `<label>-<live session id>`. The advisor
+ *  sends `advisor-<id>` so it never shares the executor's prompt cache key. */
+export function isDerivedSessionId(sessionId: string | undefined, liveId: string | undefined): boolean {
+	return Boolean(sessionId && liveId && sessionId !== liveId && sessionId.endsWith(`-${liveId}`));
+}

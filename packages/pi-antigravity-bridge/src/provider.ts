@@ -102,8 +102,9 @@ export function hasCallerScopedTools(
 export function isEphemeralSideCall(
 	context: TranscriptContext,
 	options?: SimpleStreamOptions,
+	derivedSession = false,
 ): boolean {
-	if (options?.cacheRetention !== "none" && options?.disableContinuation !== true) return false;
+	if (!derivedSession && options?.cacheRetention !== "none" && options?.disableContinuation !== true) return false;
 	if (Array.isArray((context as { tools?: unknown }).tools) && ((context as { tools?: unknown[] }).tools?.length ?? 0) > 0) {
 		return false;
 	}
@@ -588,6 +589,10 @@ const DIGEST_MAX_CHARS = 8000;
  *  and shrinks the newest-first partial-render hole. stream-json keeps
  *  DIGEST_MAX_CHARS: its digest rides inline under the prompt byte cap. */
 const ACP_DIGEST_MAX_CHARS = DEFAULT_ACP_DIGEST_MAX_CHARS;
+/** Digest cap for derived side sessions (the advisor), which review the whole
+ *  transcript in one fresh conversation. Stays under the megabyte range where
+ *  the model lost a trailing request (issue #44). */
+export const DERIVED_SESSION_DIGEST_MAX_CHARS = 600_000;
 
 /** stream-json single-prompt silent-drop cap (issue #2, probed 2026-09-30):
  *  the CLI drops any prompt past ~25KB with SUCCESS and an empty response,
@@ -951,6 +956,10 @@ export interface StreamSimpleDeps {
 	 *  worker lane: forces ephemeral conversations, uses CALLER_SCOPED_TOOL_NOTE,
 	 *  and skips caller-scoped delegation/short-circuiting. */
 	callerScopedWorker?: boolean;
+	/** Whether a session id names a side call of this session (the advisor).
+	 *  Such calls need the worker lane: the main driver is serialized, and its
+	 *  turn may be parked on the very tool that made the call. */
+	isDerivedSession?: (sessionId: string | undefined) => boolean;
 	/** Live bridged-catalog membership: the same filter chain the engine
 	 *  sees (mode, active set, session hides). Omitted in tests, which
 	 *  fall back to hasActiveTool or "the configured mode is
@@ -1936,6 +1945,10 @@ export interface DriverDeps {
 	hasActiveTool?: (name: string) => boolean;
 	/** Isolated caller-scoped worker lane (see StreamSimpleDeps). */
 	callerScopedWorker?: boolean;
+	/** Whether a session id names a side call of this session (the advisor).
+	 *  Such calls need the worker lane: the main driver is serialized, and its
+	 *  turn may be parked on the very tool that made the call. */
+	isDerivedSession?: (sessionId: string | undefined) => boolean;
 	/** Live bridged-catalog membership (mode + active set + session hides).
 	 *  Prompt notes must match the catalog the engine actually got; omitted
 	 *  in tests, which fall back to hasActiveTool or "authoritative". */
@@ -2862,7 +2875,13 @@ async function runTurnDriver(
 		// marker-only digest beside a sliced prompt is noise that also breaks
 		// agy's server-side prompt cache.
 		const digestBound = !syncBudgetFresh && Boolean(existing?.conversationId);
-		const maxChars = digestMaxCharsForEngine(engine, promptBytes, config.acp.digestMaxChars);
+		const maxChars = digestMaxCharsForEngine(
+			engine,
+			promptBytes,
+			deps.callerScopedWorker && deps.isDerivedSession?.(options?.sessionId)
+				? Math.max(config.acp.digestMaxChars, DERIVED_SESSION_DIGEST_MAX_CHARS)
+				: config.acp.digestMaxChars,
+		);
 		// A late delivery into a conversation agy already holds stays digest-less
 		// (the digest would re-send context agy has); into a fresh conversation
 		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
@@ -3646,9 +3665,18 @@ export function createStreamSimple(
 			return stream;
 		}
 
-		if (!deps.callerScopedWorker && isEphemeralSideCall(context, options)) {
+		if (!deps.callerScopedWorker && isEphemeralSideCall(context, options, deps.isDerivedSession?.(options?.sessionId))) {
 			const delegated = deps.ephemeralWorkerStreamSimple?.(model, context, options);
 			if (delegated) return delegated;
+			// No worker lane: queueing behind the live turn would deadlock when
+			// that turn is parked on the tool making this call.
+			if (deps.isDerivedSession?.(options?.sessionId) && (deps.acpDriver ?? deps.driver)?.activeHandle) {
+				const partial = newAssistant(model);
+				const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
+				deps.log?.("turn-error", { reason: "side-session-without-worker" }, "warn");
+				finalize(stream, blocks, "error", "Antigravity bridge: a side call cannot run during a live turn without the ACP worker lane");
+				return stream;
+			}
 		}
 
 		// Issue #61: a live quota-reset memo fails the attempt before any agy
@@ -3728,6 +3756,7 @@ export function createStreamSimple(
 				handoffRuntime,
 				hasActiveTool: deps.hasActiveTool,
 				callerScopedWorker: deps.callerScopedWorker,
+				isDerivedSession: deps.isDerivedSession,
 				catalogHasTool: deps.catalogHasTool,
 				// Record the engine of the driver that will ACTUALLY run: if the
 				// ACP driver is absent, the config switch falls back to stream,

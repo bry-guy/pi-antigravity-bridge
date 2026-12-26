@@ -40,7 +40,7 @@ import {
 	toPiModel,
 	type AgyModelEntry,
 } from "../src/models.ts";
-import { canForkSession, planForkRecord, type SessionStore } from "../src/sessions.ts";
+import { canForkSession, isDerivedSessionId, planForkRecord, type SessionStore } from "../src/sessions.ts";
 import {
 	APPROVAL_PARK_MS,
 	POLL_TOOL_NAME,
@@ -1075,6 +1075,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	workerAcpDriver.onTurnEnd = () => {
 		workerRoundTrips.failAll(FAIL_REASON_TURN_END);
 	};
+	const isDerivedSession = (sessionId: string | undefined) =>
+		isDerivedSessionId(sessionId, liveSessionId(currentSessionManager));
 	const workerStreamSimple = createStreamSimple({
 		entries,
 		store,
@@ -1082,6 +1084,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		roundTrips: workerRoundTrips,
 		engine: "acp",
 		callerScopedWorker: true,
+		isDerivedSession,
 		log: fileLog.log.bind(fileLog),
 	});
 	const streamSimple = createStreamSimple({
@@ -1099,6 +1102,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pendingCompactionHandoff,
 		hasActiveTool: (name) => pi.getActiveTools().includes(name),
 		hasRegisteredTool: (name) => pi.getAllTools().some((t) => t.name === name),
+		isDerivedSession,
 		callerScopedStreamSimple:
 			engine === "acp"
 				? (model, context, options) => {

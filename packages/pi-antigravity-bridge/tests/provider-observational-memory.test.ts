@@ -33,7 +33,7 @@ import {
 	isObservationalMemoryContext,
 	_resetObservationalMemoryWarnedForTesting,
 } from "../src/provider.ts";
-import { SessionStore } from "../src/sessions.ts";
+import { isDerivedSessionId, SessionStore } from "../src/sessions.ts";
 import type { DriverActivity, DriverTurnRequest, TurnDriver, TurnHandle, TurnOutcome } from "../src/driver-types.ts";
 
 const model: Model<Api> = {
@@ -540,5 +540,66 @@ describe("Observational Memory short-circuit guard", () => {
 		assert.equal(result.stopReason, "stop");
 		const textBlock = result.content.find((b) => b.type === "text") as { text: string } | undefined;
 		assert.equal(textBlock?.text, "Checking sync adapter");
+	});
+
+	it("runs an advisor side session on the worker lane with the long transcript, and refuses rather than queue without one", async () => {
+		const live = "01a2b127-aabb-7136-93a7-d321b2d6d1b4";
+		const isDerivedSession = (id: string | undefined) => isDerivedSessionId(id, live);
+		const early = "EARLY-DECISION";
+		const context = normalizeContext({
+			systemPrompt: "You are the advisor.",
+			messages: [
+				{ role: "user", content: early, timestamp: 1 },
+				{ role: "user", content: "x".repeat(100_000), timestamp: 2 },
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "Here is my plan." }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "stop",
+					timestamp: 3,
+				},
+				{ role: "user", content: "Advise.", timestamp: 4 },
+			],
+		});
+		const seen = { calls: 0 };
+		const parked = fakeDriver(seen) as unknown as TurnDriver;
+		const requests: DriverTurnRequest[] = [];
+		let sent = false;
+		const workerDriver = {
+			activeHandle: null,
+			async run(req: DriverTurnRequest) {
+				requests.push(req);
+				return {
+					id: "advisor-1",
+					outcome: Promise.resolve({ status: "OK" as const, response: "ok", conversationId: "c", finished: true, aborted: false }),
+					next: async (): Promise<DriverActivity | null> => {
+						if (sent) return null;
+						sent = true;
+						return { type: "text", delta: "ok" };
+					},
+					pushExternal: () => {},
+				};
+			},
+		} as unknown as TurnDriver;
+		const store = new SessionStore(tmpStorePath());
+		const worker = createStreamSimple({
+			entries: [], store, acpDriver: workerDriver, roundTrips: new ToolRoundTrips(workerDriver),
+			engine: "acp", callerScopedWorker: true, isDerivedSession,
+		});
+		const main = { entries: [], store, acpDriver: parked, roundTrips: new ToolRoundTrips(parked), engine: "acp" as const, isDerivedSession };
+		const options = { sessionId: `advisor-${live}` };
+
+		const ok = await createStreamSimple({ ...main, ephemeralWorkerStreamSimple: worker })(model, context, options).result();
+		assert.equal(ok.stopReason, "stop");
+		assert.equal(requests.length, 1);
+		assert.ok(requests[0].contextBlock?.text.includes(early), "advisor must see the start of the transcript");
+
+		const refused = await createStreamSimple(main)(model, context, options).result();
+		assert.equal(refused.stopReason, "error");
+		assert.match(refused.errorMessage ?? "", /worker lane/);
+		assert.equal(seen.calls, 0);
 	});
 });

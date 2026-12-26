@@ -29,7 +29,7 @@ import {
 import { logsDir } from "./config.ts";
 import { unregisterBridgeServer } from "./mcp-registration.ts";
 import { startMcpServer, type McpBridgeDeps, type McpServerHandle, type McpStartResult } from "./mcp-server.ts";
-import { SessionStore, type AgySession } from "./sessions.ts";
+import { isDerivedSessionId, SessionStore, type AgySession } from "./sessions.ts";
 
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
@@ -167,7 +167,14 @@ class Realm implements BridgeRealm {
 
 	readonly streamSimple: BridgeStreamSimple = (model, context, options) => {
 		const member = this.#memberFor(options?.sessionId, options?.signal, context);
-		if (!member) return refusedStream(model, "Antigravity bridge: no live session in this process");
+		if (!member) {
+			return refusedStream(
+				model,
+				this.#members.size === 0
+					? "Antigravity bridge: no live session in this process"
+					: `Antigravity bridge: session id ${options?.sessionId ?? "(none)"} matches none of the ${this.#members.size} live sessions in this process`,
+			);
+		}
 		return member.port.streamSimple(model, context, options);
 	};
 
@@ -245,6 +252,9 @@ class Realm implements BridgeRealm {
 			for (let i = members.length - 1; i >= 0; i--) {
 				const id = members[i].port.sessionId();
 				if (id !== undefined && sessionId.startsWith(`${id}:`)) return members[i];
+			}
+			for (let i = members.length - 1; i >= 0; i--) {
+				if (isDerivedSessionId(sessionId, members[i].port.sessionId())) return members[i];
 			}
 			// pi's summarizers mint a synthetic routing id that matches no member; the
 			// claimed AbortSignal is the only identity that survives into those calls.

@@ -505,3 +505,26 @@ test("bridgeRealm upgrades a legacy pre-reload realm missing approvalGateTools m
 	realm.setApprovalGateTools("all");
 	assert.equal(realm.approvalGateTools(), "all");
 });
+
+test("bridgeRealm routes an advisor side session to its parent when several sessions are live", async () => {
+	withTmpAgentDir();
+	const realm = bridgeRealm();
+	const port = (id: string) => ({
+		sessionId: () => id,
+		streamSimple: makeStream(`from-${id}`),
+		hasActiveTurn: () => false,
+		conversationId: () => undefined,
+	});
+	const s1 = realm.join(port("sess-1"));
+	const s2 = realm.join(port("sess-2"));
+	try {
+		const ctx = { messages: [] } as unknown as TranscriptContext;
+		const out = await realm.streamSimple(dummyModel, ctx, { sessionId: "advisor-sess-1" }).result();
+		assert.equal((out.content[0] as { text: string }).text, "from-sess-1");
+		const unknown = await realm.streamSimple(dummyModel, ctx, { sessionId: "advisor-other" }).result();
+		assert.match(unknown.errorMessage ?? "", /matches none of the 2 live sessions/);
+	} finally {
+		await s2.leave();
+		await s1.leave();
+	}
+});
