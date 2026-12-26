@@ -8,11 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "vitest";
 import {
-	ACP_TOOL_NOTE,
 	CODEMODE_NOTE,
 	SYSTEM_PROMPT_PREAMBLE,
 	TOOL_PRIORITY_NOTE,
-} from "../src/provider.js";
+	acpToolNote,
+} from "../src/provider.ts";
 import {
 	carrierSafeBody,
 	carrierScrubInfo,
@@ -21,8 +21,9 @@ import {
 	resetSyspromptAgentForTests,
 	stageSyspromptAgent,
 	syspromptAgentMd,
-} from "../src/sysprompt-agent.js";
-import { parseAgentFrontmatter } from "./helpers/frontmatter.js";
+} from "../src/sysprompt-agent.ts";
+import { PI_DEFAULT_TOOL_NAMES } from "../src/builtin-tools.ts";
+import { parseAgentFrontmatter } from "./helpers/frontmatter.ts";
 
 function tmpAgentsRoot(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "agy-sys-agents-"));
@@ -217,7 +218,7 @@ test("staged agent.md holds the safe body while the dir name keys on the origina
 test("bridge carrier constants stay free of the issue #30 trigger strings", () => {
 	// Any of the bridge's own carrier-bound text reintroducing a trigger
 	// string would 429 every stream-json carrier turn again (issue #30).
-	for (const constant of [SYSTEM_PROMPT_PREAMBLE, TOOL_PRIORITY_NOTE, ACP_TOOL_NOTE, CODEMODE_NOTE]) {
+	for (const constant of [SYSTEM_PROMPT_PREAMBLE, TOOL_PRIORITY_NOTE, acpToolNote(PI_DEFAULT_TOOL_NAMES), CODEMODE_NOTE]) {
 		assert.equal(constant.includes(PI_OPENING), false);
 		assert.equal(
 			constant.split("\n").some((line) => line.startsWith(PI_DOCS_INDEX_PREFIX)),

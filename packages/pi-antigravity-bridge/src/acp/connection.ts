@@ -17,16 +17,16 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { frameCarriesUsage } from "./events.js";
-import { buildPromptBlocks } from "./frame-pack.js";
-import type { AgyUsage } from "../driver-types.js";
-import { redactText } from "../redact.js";
-import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
-import { mergeGateGroupIntoAcpHome } from "../approval-hook.js";
-import { stageLeanAgentInHome } from "../lean-agent.js";
-import { removeStagedAgyHome, stageAgyHome } from "./home.js";
-import { withLoopbackNoProxy } from "../proxy-env.js";
-import { normalizeElicitationResponse, parseElicitationRequest, type AcpElicitationHandler, type AcpElicitationResponse } from "./elicitation.js";
+import { frameCarriesUsage } from "./events.ts";
+import { buildPromptBlocks } from "./frame-pack.ts";
+import type { AgyUsage } from "../driver-types.ts";
+import { redactText } from "../redact.ts";
+import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.ts";
+import { mergeGateGroupIntoAcpHome } from "../approval-hook.ts";
+import { stageLeanAgentInHome } from "../lean-agent.ts";
+import { removeStagedAgyHome, stageAgyHome } from "./home.ts";
+import { withLoopbackNoProxy } from "../proxy-env.ts";
+import { normalizeElicitationResponse, parseElicitationRequest, type AcpElicitationHandler, type AcpElicitationResponse } from "./elicitation.ts";
 
 const PACKAGE_VERSION = (() => {
 	try {
@@ -72,7 +72,7 @@ export interface AcpConnectionOptions {
 	bin: string;
 	binArgs?: string[];
 	/** Native agy only: filter per-pid bridges out of inherited global MCP. */
-	isolateHome?: boolean | { geminiHome?: string; parentDir?: string; stableTag?: string; keepOnExit?: boolean };
+	isolateHome?: boolean | { geminiHome?: string; parentDir?: string; stableTag?: string; keepOnExit?: boolean; shouldKeepHome?: () => boolean };
 	/** Lean agent mode: stage this agent file into the isolated home and run
 	 *  agy with `--agent <name>`. Undefined = off (the default agent). The
 	 *  file must exist before spawn (an unknown --agent makes session/new
@@ -185,6 +185,7 @@ export class AcpConnection {
 	#stderrTail = "";
 	#stagedHome: string | undefined;
 	#keepStagedHome = false;
+	#shouldKeepHome: (() => boolean) | undefined;
 	#usageSeen = false;
 	/** Set ONLY by a parsed PromptResponse.usage; this gates estimate
 	 *  suppression. #usageSeen stays diagnostic: any usage-shaped frame trips
@@ -216,6 +217,10 @@ export class AcpConnection {
 
 	get alive(): boolean {
 		return this.#child !== undefined && !this.#exited && !this.#killed;
+	}
+
+	get exited(): boolean {
+		return this.#exited;
 	}
 
 	get pid(): number | undefined {
@@ -262,6 +267,7 @@ export class AcpConnection {
 		if (this.#opts.isolateHome) {
 			const isoOpts = typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {};
 			keepOnExit = isoOpts.keepOnExit === true;
+			this.#shouldKeepHome = isoOpts.shouldKeepHome;
 			this.#stagedHome = stageAgyHome(isoOpts);
 			// Deliver this session's approval gate group into the staged home:
 			// the ACP server honors hooks from config/hooks.json there (issue
@@ -846,12 +852,17 @@ export class AcpConnection {
 		return this.#stagedHome;
 	}
 
+	keepHomeOnExit(): void {
+		this.#keepStagedHome = true;
+	}
+
 	releaseHomeOnExit(): void {
 		this.#keepStagedHome = false;
 	}
 
 	#releaseHome(): void {
-		if (this.#stagedHome && !this.#keepStagedHome) removeStagedAgyHome(this.#stagedHome);
+		const keep = this.#keepStagedHome || (this.#shouldKeepHome?.() ?? false);
+		if (this.#stagedHome && !keep) removeStagedAgyHome(this.#stagedHome);
 		this.#stagedHome = undefined;
 	}
 }

@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { leanAgentBody, leanAgentMd, LEAN_AGENT_NAME, stageLeanAgentInHome } from "../src/lean-agent.js";
-import { stageAgyHome } from "../src/acp/home.js";
+import { leanAgentBody, leanAgentMd, LEAN_AGENT_NAME, stageLeanAgentInHome } from "../src/lean-agent.ts";
+import { stageAgyHome } from "../src/acp/home.ts";
 
 describe("lean-agent body", () => {
 	test("defaults catalog: lists the direct tools and the discovery pair", () => {
@@ -15,6 +15,7 @@ describe("lean-agent body", () => {
 			tools: [
 				{ name: "read" },
 				{ name: "bash" },
+				{ name: "powershell" },
 				{ name: "edit" },
 				{ name: "write" },
 				{ name: "grep" },
@@ -28,7 +29,7 @@ describe("lean-agent body", () => {
 		assert.match(body, /ToolName/);
 		assert.match(body, /Arguments/);
 		// Every authorized default is named; every default is callable by name.
-		for (const name of ["read", "bash", "edit", "write", "grep", "find", "ls"]) {
+		for (const name of ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]) {
 			assert.match(body, new RegExp(`\\b${name}\\b`));
 		}
 		assert.match(body, /bridge_tool_info/);

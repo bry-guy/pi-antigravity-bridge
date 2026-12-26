@@ -32,9 +32,9 @@ import {
 	isEphemeralSideCall,
 	isObservationalMemoryContext,
 	_resetObservationalMemoryWarnedForTesting,
-} from "../src/provider.js";
-import { SessionStore } from "../src/sessions.js";
-import type { DriverActivity, DriverTurnRequest, TurnDriver, TurnHandle, TurnOutcome } from "../src/driver-types.js";
+} from "../src/provider.ts";
+import { SessionStore } from "../src/sessions.ts";
+import type { DriverActivity, DriverTurnRequest, TurnDriver, TurnHandle, TurnOutcome } from "../src/driver-types.ts";
 
 const model: Model<Api> = {
 	id: "gemini-flash",

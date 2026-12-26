@@ -11,8 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeContext, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { globalBridgeEntry, probeModel, startSession } from "./helpers/gate-session.js";
-import type { AnyToolDefinition } from "../src/approval-gate.js";
+import { globalBridgeEntry, probeModel, startSession } from "./helpers/gate-session.ts";
+import type { AnyToolDefinition } from "../src/approval-gate.ts";
 
 async function runBash(tool: AnyToolDefinition, command: string): Promise<string> {
 	const result = await tool.execute("call-1", { command }, undefined, undefined, undefined as never);
@@ -239,6 +239,64 @@ test("gate startup: dedicated mode avoids bash/write/edit collisions and clears 
 			false,
 			"a staged dedicated gate must not refuse turns",
 		);
+	} finally {
+		await session.shutdown();
+	}
+});
+
+test("gate startup: dedicated allow stays silent on every session start (issue #80)", { timeout: 30000 }, async () => {
+	const errors: string[] = [];
+	const origError = console.error;
+	console.error = (...args: unknown[]) => {
+		errors.push(args.map(String).join(" "));
+	};
+	try {
+		const session = await startSession(
+			{ engine: "stream-json", approvals: { gateMode: "dedicated", mode: "allow" } },
+			{},
+		);
+		try {
+			await session.restart();
+			assert.equal(
+				errors.some((line) => line.includes("approval-dedicated-allow")),
+				false,
+				"dedicated+allow must not warn on startup or /new",
+			);
+		} finally {
+			await session.shutdown();
+		}
+	} finally {
+		console.error = origError;
+	}
+});
+
+test("gate startup: dedicated with gateTools all registers agy_read and agy_tool (issue #79)", { timeout: 30000 }, async () => {
+	const session = await startSession(
+		{ engine: "stream-json", approvals: { gateMode: "dedicated", mode: "ask", gateTools: "all" } },
+		{},
+	);
+	try {
+		for (const name of ["agy_bash", "agy_write", "agy_edit", "agy_read", "agy_tool"]) {
+			assert.ok(session.tools.has(name), `gateTools all must register ${name}`);
+		}
+		const tool = session.tools.get("agy_tool");
+		assert.ok(tool, "agy_tool registered");
+		const props = (tool.parameters as { properties: Record<string, unknown> }).properties;
+		assert.ok(props.tool, "agy_tool schema carries tool");
+		assert.ok(props.args, "agy_tool schema carries args");
+	} finally {
+		await session.shutdown();
+	}
+});
+
+test("gate startup: dedicated default coverage registers no agy_read or agy_tool", { timeout: 30000 }, async () => {
+	const session = await startSession(
+		{ engine: "stream-json", approvals: { gateMode: "dedicated", mode: "ask" } },
+		{},
+	);
+	try {
+		for (const name of ["agy_bash", "agy_write", "agy_edit"]) assert.ok(session.tools.has(name), `must register ${name}`);
+		for (const name of ["agy_read", "agy_tool"]) assert.equal(session.tools.has(name), false, `must not register ${name}`);
 	} finally {
 		await session.shutdown();
 	}

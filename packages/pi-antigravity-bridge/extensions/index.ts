@@ -27,19 +27,20 @@ import {
 	type ExtensionUIContext,
 	createBashToolDefinition,
 	createEditToolDefinition,
+	createReadToolDefinition,
 	createWriteToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { DIALOG_OPTIONS, DialogMenu, dialogBlocked, type DialogRow } from "@estebanforge/pi-tui-dialogs";
-import { warnToastText } from "../src/warn-toast.js";
+import { warnToastText } from "../src/warn-toast.ts";
 import {
 	entriesFromRaw,
 	FALLBACK_MODELS,
 	loadModelCatalogRaw,
 	toPiModel,
 	type AgyModelEntry,
-} from "../src/models.js";
-import { canForkSession, planForkRecord, type SessionStore } from "../src/sessions.js";
+} from "../src/models.ts";
+import { canForkSession, planForkRecord, type SessionStore } from "../src/sessions.ts";
 import {
 	APPROVAL_PARK_MS,
 	POLL_TOOL_NAME,
@@ -55,21 +56,23 @@ import {
 	rotateSessionOnCompaction,
 	sessionKey,
 	type NativeDisplayEvent,
-} from "../src/provider.js";
-import { SessionReplayImporter } from "../src/session-import.js";
-import { answerElicitationForm, type ElicitationUi } from "../src/elicitation-ui.js";
-import { handoffToast } from "../src/handoff-toast.js";
-import { hasAntigravityAuthMetadata } from "../src/auth-state.js";
-import { collectNativeFileOps } from "../src/native-fileops.js";
+} from "../src/provider.ts";
+import { SessionReplayImporter } from "../src/session-import.ts";
+import { answerElicitationForm, type ElicitationUi } from "../src/elicitation-ui.ts";
+import { handoffToast } from "../src/handoff-toast.ts";
+import { hasAntigravityAuthMetadata } from "../src/auth-state.ts";
+import { collectNativeFileOps } from "../src/native-fileops.ts";
 import {
 	FAIL_REASON_AGENT_END,
 	isRoutinePreemptError,
 	preemptParkedTurnForCompaction,
 	preemptParkedTurnOnAgentEnd,
-} from "../src/compaction-preempt.js";
-import { PollRunFolder, type PollRunData } from "../src/poll-fold.js";
+} from "../src/compaction-preempt.ts";
+import { PollRunFolder, type PollRunData } from "../src/poll-fold.ts";
+import { formatToolDuration, parseShellOutput, SHELL_PREVIEW_LINES, tailShellOutput } from "../src/shell-display.ts";
 import {
-	DEDICATED_GATE_TOOL_NAMES,
+	DEDICATED_GATE_TOOLS,
+	DEDICATED_ONLY_GATE_KINDS,
 	GATE_TOOL_KINDS,
 	createDedicatedGateTool,
 	createShadowTool,
@@ -77,44 +80,45 @@ import {
 	stripMarkerFields,
 	bashSettingsOptions,
 	type AnyToolDefinition,
+	type GateAllKind,
 	type GatePolicy,
 	type GateToolKind,
-} from "../src/approval-gate.js";
-import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval-detect.js";
-import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.js";
-import { StreamDriver } from "../src/driver.js";
-import { AcpDriver } from "../src/acp/driver.js";
-import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.js";
-import { cleanupManagedAcpInstall } from "../src/acp/setup.js";
-import { agyAuthenticationMessage } from "../src/agy-install.js";
-import { createAgySetupOffer } from "../src/agy-setup.js";
-import { ensureQueuedMessagesDefaults } from "../src/queued-messages.js";
-import type { TurnDriver, TurnOutcome } from "../src/driver-types.js";
-import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyMode, type BridgeTools, type Engine, type ThinkingTier } from "../src/config.js";
-import { agyMissingMessage, ENGINE_SETTINGS_ROW_ID, engineSettingsRow, isAgyInstalled, savedEngineMessage, shouldOfferEnginePicker, showEnginePicker } from "../src/engine-picker.js";
-import { agyVersionVerdict, agyUpdateMessage, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION, MIN_GEMINI_DIR_VERSION, probeGeminiDirFlag, resolveStreamHomeMode } from "../src/agy-version.js";
-import { isValidAgyAgentName, listAgyAgents } from "../src/agents.js";
-import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.js";
+} from "../src/approval-gate.ts";
+import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval-detect.ts";
+import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.ts";
+import { StreamDriver } from "../src/driver.ts";
+import { AcpDriver } from "../src/acp/driver.ts";
+import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.ts";
+import { cleanupManagedAcpInstall } from "../src/acp/setup.ts";
+import { agyAuthenticationMessage } from "../src/agy-install.ts";
+import { createAgySetupOffer } from "../src/agy-setup.ts";
+import { ensureQueuedMessagesDefaults } from "../src/queued-messages.ts";
+import type { TurnDriver, TurnOutcome } from "../src/driver-types.ts";
+import { configPath, configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, removeLegacyAcpBin, saveConfig, type AcpConfig, type AgyMode, type BridgeTools, type Engine, type GateConfig, type GateTools, type ThinkingTier } from "../src/config.ts";
+import { agyMissingMessage, ENGINE_SETTINGS_ROW_ID, engineSettingsRow, isAgyInstalled, savedEngineMessage, shouldOfferEnginePicker, showEnginePicker } from "../src/engine-picker.ts";
+import { agyVersionVerdict, agyUpdateMessage, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION, MIN_GEMINI_DIR_VERSION, probeGeminiDirFlag, resolveStreamHomeMode } from "../src/agy-version.ts";
+import { isValidAgyAgentName, listAgyAgents } from "../src/agents.ts";
+import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.ts";
 import { spawn } from "node:child_process";
-import { fetchAgyQuota, formatAgyQuotaReport } from "../src/usage.js";
-import { fetchAgyAccount, formatAgyAccountLine } from "../src/account.js";
-import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.js";
-import { showArtifactsBrowser } from "../src/artifacts-ui.js";
-import { listAgyTasks, tailAgyTaskLog } from "../src/tasks.js";
-import { showTasksBrowser } from "../src/tasks-ui.js";
-import { agyConversationDir } from "../src/agy-paths.js";
-import { armBackgroundWatch, rearmPlansFromEntries, type BackgroundWatchEntry, type BackgroundWatchHandle } from "../src/background-watch.js";
-import { redactText } from "../src/redact.js";
-import { leanAgentBody, LEAN_AGENT_NAME } from "../src/lean-agent.js";
-import { createDailyLogger, type DailyLogger } from "../src/daily-log.js";
-import { registerAskAntigravityTool, toolModelsFromRaw } from "../src/ask-tool.js";
-import { registerWebTools } from "../src/web-tools.js";
-import { bridgeMcpConfigDir, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.js";
+import { fetchAgyQuota, formatAgyQuotaReport } from "../src/usage.ts";
+import { fetchAgyAccount, formatAgyAccountLine, probeLoginStatus } from "../src/account.ts";
+import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.ts";
+import { showArtifactsBrowser } from "../src/artifacts-ui.ts";
+import { listAgyTasks, tailAgyTaskLog } from "../src/tasks.ts";
+import { showTasksBrowser } from "../src/tasks-ui.ts";
+import { agyConversationDir } from "../src/agy-paths.ts";
+import { armBackgroundWatch, rearmPlansFromEntries, type BackgroundWatchEntry, type BackgroundWatchHandle } from "../src/background-watch.ts";
+import { redactText } from "../src/redact.ts";
+import { leanAgentBody, LEAN_AGENT_NAME } from "../src/lean-agent.ts";
+import { createDailyLogger, type DailyLogger } from "../src/daily-log.ts";
+import { registerAskAntigravityTool, toolModelsFromRaw } from "../src/ask-tool.ts";
+import { registerWebTools } from "../src/web-tools.ts";
+import { bridgeMcpConfigDir, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.ts";
 import {
 	registerBridgeServer,
 	healBridgeSuppression,
 	sweepStaleBridgeServers,
-} from "../src/mcp-registration.js";
+} from "../src/mcp-registration.ts";
 import {
 	approvalHookScriptPath,
 	bridgeRealm,
@@ -122,7 +126,7 @@ import {
 	type BridgeEndpoint,
 	type ExtraRouteHandle,
 	type RealmSession,
-} from "../src/runtime.js";
+} from "../src/runtime.ts";
 import {
 	ACTIVATE_SKILL_TOOL_NAME,
 	activateSkillSchema,
@@ -131,8 +135,8 @@ import {
 	readSkillBody,
 	scanSkills,
 	type SkillLite,
-} from "../src/skills.js";
-import { mapAgyToolToNative } from "../src/native-tools.js";
+} from "../src/skills.ts";
+import { mapAgyToolToNative } from "../src/native-tools.ts";
 import {
 	CALL_TOOL_NAME,
 	TOOL_INFO_TOOL_NAME,
@@ -145,11 +149,11 @@ import {
 	bridgedPiTools,
 	formatBridgeToolInfo,
 	parseBridgeCallRequest,
-} from "../src/bridge-catalog.js";
-import { DIRECT_TOOLS_FILE, readDirectTools, resolveDirectToolExtras } from "../src/direct-tools.js";
+} from "../src/bridge-catalog.ts";
+import { DIRECT_TOOLS_FILE, readDirectTools, resolveDirectToolExtras } from "../src/direct-tools.ts";
 import { Type } from "typebox";
-import { patchStatus, restorePatch } from "../src/patch-cleanup.js";
-import { withDialogLock } from "../src/dialog-lock.js";
+import { patchStatus, restorePatch } from "../src/patch-cleanup.ts";
+import { withDialogLock } from "../src/dialog-lock.ts";
 
 function resolveAgyBinary(): string {
 	return process.env.AGY_BIN || "agy";
@@ -487,8 +491,51 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// titles and optional diffs. Unlike a synthetic Pi toolCall this does not
 	// re-execute edits, park the turn, or add tool results to model context.
 	if (engine === "acp") {
-		pi.registerEntryRenderer<NativeDisplayEvent>("agy-native-event", (entry, { expanded }, theme) => {
+		pi.registerEntryRenderer<NativeDisplayEvent>("agy-native-event", (entry, { expanded, keyHint }, theme) => {
 			const event = entry.data;
+			if (event?.command && !event.path && !event.diff) {
+				const parsed = event.shellBody
+					? { exitCode: event.exitCode, body: (event.output ?? "").replace(/\s+$/, "") }
+					: parseShellOutput(event.output);
+				const exitCode = event.exitCode ?? parsed.exitCode;
+				const bodyLines = parsed.body ? parsed.body.split(/\r?\n/) : [];
+				const cmdLines = event.command.split(/\r?\n/);
+				const failed = event.status === "failed" || (exitCode !== undefined && exitCode !== 0);
+				const prompt = (() => {
+					try {
+						const active = pi.getActiveTools();
+						if (active.includes("powershell")) return "PS>";
+						if (active.includes("bash")) return "$";
+					} catch {
+						/* fall through to platform */
+					}
+					return process.platform === "win32" ? "PS>" : "$";
+				})();
+				const header = expanded
+					? cmdLines.map((line, i) => (i === 0 ? `${prompt} ` : "    ") + line).join("\n")
+					: `${prompt} ${cmdLines[0]}${cmdLines.length > 1 ? " …" : ""}`;
+				const exitNote = exitCode !== undefined && exitCode !== 0 ? ` (exit ${exitCode})` : "";
+				const earlierLines = (count: number): string => `${count} earlier line${count === 1 ? "" : "s"}`;
+				const lines = [theme.fg("toolTitle", theme.bold(header)) + (exitNote ? theme.fg("error", exitNote) : "")];
+				if (expanded && bodyLines.length > 0) {
+					const omitted = event.outputOmittedLines ?? 0;
+					if (omitted > 0) lines.push("", theme.fg("muted", `... (${earlierLines(omitted)} not saved)`));
+					else if (event.outputTruncated) lines.push("", theme.fg("muted", "... (earlier output truncated)"));
+					lines.push("", ...bodyLines.map((line) => theme.fg("toolOutput", line)));
+				} else if (bodyLines.length > 0) {
+					const hidden = (event.outputOmittedLines ?? 0) + Math.max(0, bodyLines.length - SHELL_PREVIEW_LINES);
+					lines.push("");
+					if (hidden > 0) {
+						lines.push(theme.fg("muted", `... (${earlierLines(hidden)},`) + ` ${keyHint("app.tools.expand", "to expand")}` + theme.fg("muted", ")"));
+					} else if (event.outputTruncated) {
+						lines.push(theme.fg("muted", "... (earlier output truncated,") + ` ${keyHint("app.tools.expand", "to expand")}` + theme.fg("muted", ")"));
+					}
+					lines.push(...bodyLines.slice(-SHELL_PREVIEW_LINES).map((line) => theme.fg("toolOutput", line)));
+				}
+				if (event.durationMs !== undefined) lines.push("", theme.fg("muted", `Took ${formatToolDuration(event.durationMs)}`));
+				const bgName = failed ? "toolErrorBg" : "toolSuccessBg";
+				return new Text(lines.join("\n"), 1, 1, (s: string) => theme.bg(bgName, s));
+			}
 			// Collapsed detail: most-specific signal wins (path, command, agy's own
 			// display text). The name is NOT a fallback here - it rendered "ls ls"
 			// duplication whenever the event carried neither path nor command.
@@ -560,13 +607,30 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		if (pendingNativeTools === 0) activeUi?.setStatus("agy-native", undefined);
 		// Bound persisted session size; the ACP result and diff may be megabytes.
 		// path stays whole: the compaction fileOps (#32) fold it verbatim.
-		pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
-			...event,
-			output: event.output?.slice(0, 4000),
-			diff: event.diff?.slice(0, 12000),
-			command: event.command?.slice(0, 500),
-			query: event.query?.slice(0, 500),
-		});
+		const shellEvent = Boolean(event.command && !event.path && !event.diff);
+		const persisted: NativeDisplayEvent = shellEvent
+			? (() => {
+					const parsed = parseShellOutput(event.output);
+					const tail = tailShellOutput(parsed.body);
+					return {
+						...event,
+						shellBody: true,
+						output: tail.text,
+						exitCode: event.exitCode ?? parsed.exitCode,
+						outputOmittedLines: tail.omittedLines > 0 ? tail.omittedLines : undefined,
+						outputTruncated: tail.truncated || undefined,
+						command: event.command?.slice(0, 2000),
+						query: event.query?.slice(0, 500),
+					};
+				})()
+			: {
+					...event,
+					output: event.output?.slice(0, 4000),
+					diff: event.diff?.slice(0, 12000),
+					command: event.command?.slice(0, 500),
+					query: event.query?.slice(0, 500),
+				};
+		pi.appendEntry<NativeDisplayEvent>("agy-native-event", persisted);
 	};
 	// Native re-exec only emits for builtins actually active in the session;
 	// anything else (or an unknown name) falls back to the wrapper card.
@@ -589,6 +653,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			{ status: outcome.status, error: outcome.error?.slice(0, 500), aborted: outcome.aborted },
 			outcome.status === "OK" || isRoutinePreemptError(outcome.error) ? "info" : "warn",
 		);
+		pendingNativeTools = 0;
+		activeUi?.setStatus("agy-native", undefined);
 		roundTrips.failAll(FAIL_REASON_TURN_END);
 		// Closes a poll run that no display event flushed.
 		closePollRun();
@@ -1136,7 +1202,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// pi-ask-antigravity keeps deferring even then: off means NO delegation
 	// tool from either package, not a fallback to pi-ask-antigravity.
 	if (loadConfig().askTool) {
-		await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog), () => gateUnavailable);
+		await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog), () => gateUnavailable, () => realm.approvalGateTools());
 	}
 	// Web tools are opt-in (config.webTools, default off): Antigravity sessions
 	// already have native web tools; these serve NON-Antigravity providers.
@@ -1182,6 +1248,27 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
 	// Availability checks never block bridge startup. The setup offer owns
 	// prompting, deduplication, and failure containment.
+	// Startup credential hint (issue #81): marker files are only a hint, so
+	// when none exist fall back to `agy login --status` before warning. Runs
+	// fire-and-forget so a slow probe never delays the version check; the
+	// once-flag is set before the await so concurrent callers cannot double-warn.
+	async function checkAgyAuthHint(ctx: { ui: ExtensionUIContext; mode: string }): Promise<void> {
+		if (agyAuthHintWarned) return;
+		if (hasAntigravityAuthMetadata()) return;
+		agyAuthHintWarned = true;
+		try {
+			const status = await probeLoginStatus(binary);
+			if (status.status === "signed_in") return;
+			const authHint =
+				"No Antigravity credentials found on this machine (no credential files, and `agy login --status` does not report a signed-in account). Run `agy acp --login` before selecting an antigravity model.";
+			fileLog.log("auth-metadata", { found: false, status: status.status }, "warn");
+			if (ctx.mode === "tui") ctx.ui.notify(authHint, "warning");
+			else console.error(`[antigravity-bridge] ${authHint}`);
+		} catch (err) {
+			fileLog.log("auth-metadata", { error: String(err) }, "warn");
+		}
+	}
+
 	async function checkAgySetup(ctx: { ui: ExtensionUIContext; mode: string }, selectedEngine: Engine, explicit = false): Promise<void> {
 		try {
 			if (!isAgyInstalled(binary)) {
@@ -1199,16 +1286,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				if (explicit && ctx.mode === "tui") ctx.ui.notify(agyVersionMessage, "warning");
 				return;
 			}
+			// Soft, once-per-process login hint (issue #81): marker-file absence
+			// is only a hint, so the status probe decides in the background.
+			void checkAgyAuthHint(ctx);
 			const rawCheck = await checkAgyCliVersion(binary);
-			// Soft, once-per-process login hint: newer agy keeps tokens in the OS
-			// credential store, so marker-file absence is a hint, not proof.
-			if (!agyAuthHintWarned && !hasAntigravityAuthMetadata()) {
-				agyAuthHintWarned = true;
-				const authHint = "No Antigravity credentials found on this machine. Run `agy acp --login` before selecting an antigravity model (a keyring-only login may leave no credential files, in which case ignore this).";
-				fileLog.log("auth-metadata", { found: false }, "warn");
-				if (ctx.mode === "tui") ctx.ui.notify(authHint, "warning");
-				else console.error(`[antigravity-bridge] ${authHint}`);
-			}
 			const floor = selectedEngine === "acp" ? MIN_AGY_ACP_VERSION : MIN_AGY_VERSION;
 			const check = agyVersionVerdict(rawCheck.raw, floor);
 			if (check.status !== "unsupported") return;
@@ -1615,6 +1696,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// Gate off: drop this session's private hooks file.
 					const unstaged = removeGateHooks();
 					if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
+					realm.setApprovalGateTools("changes");
 				} else {
 					const shadowCheckNames = GATE_TOOL_KINDS.filter((name) => !registeredShadowTools.has(name));
 					const collisions = mode === "shadow" ? findToolCollisions(pi.getAllTools(), shadowCheckNames) : [];
@@ -1645,11 +1727,17 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					);
 					// Private per-realm staging (issue #5 isolation): the gate group goes
 					// into the bridge add-dir that ONLY this process's agy receives.
+					const gateTools = cfg.approvals.gateTools;
+					// Latch the coverage the hooks are staged with: the approval server
+					// and AskAntigravity read this value, never live config, so a
+					// mid-session change cannot drift from the staged matcher.
+					realm.setApprovalGateTools(gateTools);
 					const staged = stageGateHooks(bridgeMcpConfigDir(), {
 						port: r.handle.port,
 						token: r.handle.realmToken,
 						scriptPath,
 						parkBudgetMs: APPROVAL_PARK_MS,
+						gateTools,
 					});
 					fileLog.log("approval-staged", { mode, script: scriptPath, ...staged }, staged.wrote ? "info" : "debug");
 
@@ -1659,13 +1747,39 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// twins (keeping shellCommandPrefix/shellPath); dedicated mode
 					// uses only label and parameter schema and never executes locally.
 					const gateCwd = process.cwd();
-					const bases: Record<GateToolKind, AnyToolDefinition> = {
+					const toolBase: AnyToolDefinition = {
+						name: DEDICATED_GATE_TOOLS.tool,
+						label: "Tool",
+						description: "",
+						parameters: Type.Object({
+							tool: Type.String({ description: "agy native tool name." }),
+							path: Type.Optional(Type.String({ description: "File path argument, when the call carries one." })),
+							args: Type.Optional(Type.Any({ description: "Raw agy tool arguments." })),
+						}),
+						execute: async () => {
+							throw new Error("approval gate: agy_tool never executes locally.");
+						},
+					} as unknown as AnyToolDefinition;
+					const bases: Record<GateAllKind, AnyToolDefinition> = {
 						bash: (mode === "shadow"
 							? createBashToolDefinition(gateCwd, bashSettingsOptions(pi))
 							: createBashToolDefinition(gateCwd)) as unknown as AnyToolDefinition,
 						write: createWriteToolDefinition(gateCwd) as unknown as AnyToolDefinition,
 						edit: createEditToolDefinition(gateCwd) as unknown as AnyToolDefinition,
+						read: createReadToolDefinition(gateCwd) as unknown as AnyToolDefinition,
+						tool: toolBase,
 					};
+					// Shadow mode only shadows the mutating builtins; read/tool are
+					// dedicated-only whatever the gate mode (issue #79).
+					const shadowKinds: GateToolKind[] = mode === "shadow" ? [...GATE_TOOL_KINDS] : [];
+					const dedicatedKinds: GateAllKind[] =
+						mode === "dedicated"
+							? gateTools === "all"
+								? [...GATE_TOOL_KINDS, ...DEDICATED_ONLY_GATE_KINDS]
+								: [...GATE_TOOL_KINDS]
+							: gateTools === "all"
+								? [...DEDICATED_ONLY_GATE_KINDS]
+								: [];
 					const askMode = cfg.approvals.mode;
 					const policy: GatePolicy = async ({ tool, params, ctx }) => {
 						if (askMode === "allow") return { allow: true };
@@ -1693,17 +1807,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						return ok ? { allow: true } : { allow: false, reason: `declined in pi (agy ${tool})` };
 					};
 					const handle = r.handle;
-					for (const [kind, base] of Object.entries(bases) as Array<[GateToolKind, AnyToolDefinition]>) {
+					for (const kind of shadowKinds) {
 						pi.registerTool(
-							mode === "dedicated"
-								? createDedicatedGateTool(kind, base, policy, { verifyTicket: (t) => handle.approvals.has(t) })
-								: createShadowTool(base, policy, { verifyTicket: (t) => handle.approvals.has(t) }),
+							createShadowTool(bases[kind], policy, { verifyTicket: (t) => handle.approvals.has(t) }),
 						);
-						if (mode === "shadow") registeredShadowTools.add(kind);
+						registeredShadowTools.add(kind);
 					}
-					if (mode === "dedicated") {
+					for (const kind of dedicatedKinds) {
+						pi.registerTool(
+							createDedicatedGateTool(kind, bases[kind], policy, { verifyTicket: (t) => handle.approvals.has(t) }),
+						);
+					}
+					if (dedicatedKinds.length > 0) {
 						const registeredNames = new Set(pi.getAllTools().map((t) => t.name));
-						const dropped = DEDICATED_GATE_TOOL_NAMES.filter((name) => !registeredNames.has(name));
+						const dropped = dedicatedKinds.map((kind) => DEDICATED_GATE_TOOLS[kind]).filter((name) => !registeredNames.has(name));
 						if (dropped.length > 0) {
 							const reason = `dedicated approval gate tools were filtered out by pi (${dropped.join(", ")}); add them to --tools or avoid --no-tools`;
 							removeGateHooks();
@@ -1711,14 +1828,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 							fileLog.log("approval-dedicated-filtered", { dropped }, "error");
 							return;
 						}
+						// Info, not warn: the toast repeated a deliberate two-knob choice on
+						// every session start (issue #80); /agy doctor shows the state.
 						if (askMode === "allow") {
 							fileLog.log(
 								"approval-dedicated-allow",
 								{
-									message:
-										"dedicated gate mode with approvals.mode=allow leaves agy_bash/agy_write/agy_edit ungated by third-party bash/write/edit extensions",
+									message: `dedicated gate mode with approvals.mode=allow leaves ${dedicatedKinds.map((kind) => DEDICATED_GATE_TOOLS[kind]).join("/")} ungated by third-party extensions`,
 								},
-								"warn",
+								"info",
 							);
 						}
 					}
@@ -1726,6 +1844,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// approval toolUse must never dispatch to the REAL builtin and
 					// execute locally.
 					roundTrips.approvalGateMode = mode === "dedicated" ? "dedicated" : "shadow";
+					roundTrips.approvalGateTools = gateTools;
 					roundTrips.approvalPark = handle.approvals;
 					gateUnavailable = undefined;
 				}
@@ -1814,6 +1933,7 @@ interface PendingConfig {
 	systemPrompt?: boolean;
 	backgroundWatch?: boolean;
 	acp?: Partial<AcpConfig>;
+	approvals?: GateConfig;
 }
 
 /** Doctor line for direct-tools.txt: which names are live, which ignored and
@@ -2163,7 +2283,9 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 			if (gateProblem) {
 				lines.push(`  approval gate: UNAVAILABLE (${gateProblem})`);
 			} else if (resolvedGateMode === "dedicated") {
-				lines.push("  approval gate: dedicated (agy_bash, agy_write, agy_edit); third-party extensions matching bash/write/edit do not gate these calls, so approvals.mode is the sole policy");
+				lines.push(
+					`  approval gate: dedicated (agy_bash, agy_write, agy_edit${config.approvals.gateTools === "all" ? ", agy_read, agy_tool" : ""}); third-party extensions matching bash/write/edit do not gate these calls, so approvals.mode=${config.approvals.mode} is the sole policy${config.approvals.mode === "allow" ? " (agy_* calls are NOT gated)" : ""}`,
+				);
 			}
 			if (engine === "acp" && resolvedGateMode !== "off"
 				&& rawCliCheck.status === "ok" && agyVersionVerdict(rawCliCheck.raw, "1.5.12").status === "unsupported") {
@@ -2640,6 +2762,14 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			values: ["auto-approved", "prompt"],
 		},
 		{
+			id: "gate-tools",
+			label: "Approval gate covers",
+			description:
+				"Applies only when the approval gate is active (approvals.gateMode, see /agy doctor). changes (default): commands, file writes and edits need approval. all: every Antigravity native tool also needs it, such as file reads, web search and subagents. Turns are slower and use more tokens, approvals.mode ask shows a dialog for each call, and AskAntigravity is refused. Rules for the added tools must match agy_read and agy_tool. Takes effect on the next session start.",
+			currentValue: config.approvals.gateTools,
+			values: ["changes", "all"],
+		},
+		{
 			id: "ask",
 			label: "AskAntigravity tool",
 			description:
@@ -2758,6 +2888,8 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 							pending.defaultModel = newValue;
 						} else if (id === "thinking") {
 							pending.defaultThinking = newValue as ThinkingTier;
+						} else if (id === "gate-tools") {
+							pending.approvals = { ...config.approvals, gateTools: newValue as GateTools };
 						} else if (id === "ask") {
 							pending.askTool = newValue === "on";
 						} else if (id === "web") {
@@ -2847,6 +2979,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			pending.acp?.elicitation !== undefined
 				? `ACP elicitation=${next.acp.elicitation ? "on" : "off"}`
 				: null,
+			pending.approvals?.gateTools !== undefined ? `gateTools=${next.approvals.gateTools}` : null,
 		]
 			.filter(Boolean)
 			.join(", ");

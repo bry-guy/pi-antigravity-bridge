@@ -13,8 +13,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { normalizeAgyAgentName } from "./agents.js";
-import { writeJsonAtomic } from "./atomic-write.js";
+import { normalizeAgyAgentName } from "./agents.ts";
+import { writeJsonAtomic } from "./atomic-write.ts";
 
 /** pi's agent dir (env override PI_CODING_AGENT_DIR, else ~/.pi/agent); every
  *  bridge-owned path derives from it so isolated or rebranded pi homes keep
@@ -77,9 +77,17 @@ export type GateMode = "auto" | "shadow" | "dedicated" | "off";
  *  "deny" auto-rejects. */
 export type GateAskMode = "ask" | "allow" | "deny";
 
+/** Which agy native tools the gate covers (issue #79).
+ *  "changes" (default): commands, writes, edits (GATED_AGY_TOOLS).
+ *  "all": every native tool call, including reads and unknown tools; the
+ *  bridge's own MCP tools stay excluded server-side. Opt-in: adds one round
+ *  trip per native call. */
+export type GateTools = "changes" | "all";
+
 export interface GateConfig {
 	gateMode: GateMode;
 	mode: GateAskMode;
+	gateTools: GateTools;
 }
 
 export interface AcpConfig {
@@ -193,7 +201,7 @@ export interface AgyConfig {
 	/** Which pi tools the MCP bridge exposes to agy: "none" (bridge off),
 	 *  "all" (every registered non-core-builtin tool incl. other Ask*
 	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair on
-	 *  both engines, and ACP declares the seven default builtins directly;
+	 *  both engines, and ACP declares pi's core file and shell builtins (incl. powershell) directly;
 	 *  default - users expect the bridge working out of the box, and the
 	 *  "mcp" surface serves an empty catalog on installs without
 	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools, pi 1.x builtin MCP and
@@ -304,7 +312,7 @@ const DEFAULTS: AgyConfig = {
 	systemPrompt: true,
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 5,
-	approvals: { gateMode: "auto", mode: "ask" },
+	approvals: { gateMode: "auto", mode: "ask", gateTools: "changes" },
 	acp: {
 		usageEstimate: "estimate",
 		sessionTimeoutMs: 20_000,
@@ -654,6 +662,22 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		askRaw === "allow" || askRaw === "deny"
 			? askRaw
 			: "ask";
+	// Unknown values fall back to "changes": a typo must never silently
+	// gate every native call. A present-but-unparseable value warns so the
+	// user does not believe reads are gated when they are not.
+	const gateToolsValue = process.env.AGY_APPROVALS_GATE_TOOLS ?? file.approvals?.gateTools;
+	const gateToolsRaw = String(gateToolsValue ?? DEFAULTS.approvals.gateTools).toLowerCase();
+	let gateTools: GateTools;
+	if (gateToolsRaw === "all" || gateToolsRaw === "changes") {
+		gateTools = gateToolsRaw;
+	} else {
+		gateTools = "changes";
+		if (gateToolsValue !== undefined) {
+			parseWarnings.push(
+				`approvals.gateTools: ${JSON.stringify(gateToolsValue)} is not "changes" or "all"; using default changes`,
+			);
+		}
+	}
 
 	const fileAcp = (typeof file.acp === "object" && file.acp !== null ? file.acp : {}) as Partial<AcpConfig>;
 	// Unknown values fall back to "estimate" (same narrow-parse pattern as
@@ -734,7 +758,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		turnTimeoutMin,
 		inactivityTimeoutMin,
 		agent,
-		approvals: { gateMode, mode: gateAskMode },
+		approvals: { gateMode, mode: gateAskMode, gateTools },
 		patchCleanupNotified: file.patchCleanupNotified === true,
 		streamJsonAcknowledged: file.streamJsonAcknowledged === true,
 		parseWarnings: parseWarnings.length > 0 ? parseWarnings : undefined,
@@ -808,7 +832,13 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 		...defaultsOnDisk,
 		...file,
 		...(file.approvals !== undefined
-			? { approvals: { gateMode: fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode, mode: fileApprovals.mode ?? DEFAULTS.approvals.mode } }
+			? {
+					approvals: {
+						gateMode: fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode,
+						mode: fileApprovals.mode ?? DEFAULTS.approvals.mode,
+						gateTools: fileApprovals.gateTools ?? DEFAULTS.approvals.gateTools,
+					},
+				}
 			: {}),
 		...restPatch,
 		acp: mergedAcp,

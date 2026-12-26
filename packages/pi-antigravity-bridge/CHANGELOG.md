@@ -2,7 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.24.3] - 2026-12-25
+
+### Fixed
+
+- Pi's `powershell` builtin is now bridged on Windows (issue #83, thanks @ThatAmuzak): it joins the core file and shell builtins list (`PI_DEFAULT_TOOL_NAMES`, the lean-agent direct list, and the ACP note), so an active `powershell` tool reaches agy directly under `bridgeTools: "all"` on ACP instead of falling back to agy's native `run_command` (which the reporter observed running legacy Windows PowerShell 5.1). Note the behavior change: bridged `powershell` runs pi-side and is not gated by `approvals.mode` or `skipPermissions` (like bridged bash on ACP), and permission extensions matching only `bash` do not match it. The ACP note now gates on an active `bash` or `powershell` and is built from the tools actually active in pi (it lists only those builtins and names the active shell, `acpToolNote()`), and the tool-priority note says "Pi Bridge shell tool" instead of naming bash only. [src/bridge-catalog.ts](src/bridge-catalog.ts), [src/lean-agent.ts](src/lean-agent.ts), [src/provider.ts](src/provider.ts), [docs/ENGINES.md](docs/ENGINES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [tests/bridge-catalog.test.ts](tests/bridge-catalog.test.ts), [tests/lean-agent.test.ts](tests/lean-agent.test.ts), [tests/provider-sysprompt.test.ts](tests/provider-sysprompt.test.ts), [tests/sysprompt-agent.test.ts](tests/sysprompt-agent.test.ts).
+
+## [1.24.2] - 2026-12-25
+
+### Added
+
+- Opt-in `approvals.gateTools: "all"` (`AGY_APPROVALS_GATE_TOOLS=all`) gates every agy native tool call through pi, not only the mutating set (issue #79, thanks @Chaldron). It stages the catch-all `PreToolUse` matcher, maps native reads to the hidden dedicated `agy_read` tool (resolved `path`) and every other native tool to `agy_tool` (`{tool, path?, args}`), keeps mutating tools on their existing mapping, excludes the bridge's own MCP tools server-side while other MCP servers' tools stay gated, and dedupes duplicate hook fires by agy `toolCall.id` so both pollers share one park and decision. `AskAntigravity` consults are refused under `gateTools: "all"` (no streaming turn to park every call into). Default stays `changes` (commands, writes, edits). The `/agy` settings picker gains an "Approval gate covers" row (`changes` | `all`) with the trade-offs in its description, the staged coverage is latched for the session so a mid-session config change cannot drift from the staged hook matcher, and an unparseable `approvals.gateTools` value now surfaces a config warning. [extensions/index.ts](extensions/index.ts), [src/approval-gate.ts](src/approval-gate.ts), [src/approval-hook.ts](src/approval-hook.ts), [src/mcp-server.ts](src/mcp-server.ts), [src/provider.ts](src/provider.ts), [src/config.ts](src/config.ts), [src/ask-tool.ts](src/ask-tool.ts), [docs/APPROVAL-GATE.md](docs/APPROVAL-GATE.md), [tests/approval-park.test.ts](tests/approval-park.test.ts), [tests/approval-gate.test.ts](tests/approval-gate.test.ts), [tests/approval-hook.test.ts](tests/approval-hook.test.ts), [tests/gate-startup.test.ts](tests/gate-startup.test.ts), [scripts/probe-gate-all.mjs](scripts/probe-gate-all.mjs).
+
+### Fixed
+
+- The startup credential hint no longer fires on a keyring-only login that leaves no marker files on disk (Windows, issue #81, thanks @woui003woui): when `hasAntigravityAuthMetadata()` finds no marker, `checkAgySetup()` now runs `agy login --status` (shared `probeLoginStatus` from [src/account.ts](src/account.ts)) before warning. A `signed_in` status stays silent; `signed_out`, `unknown` and `unavailable` keep the hint (fail-soft). The probe runs fire-and-forget so a slow `agy` never delays the version check, and the once-flag is set before the await so concurrent checks warn at most once. [extensions/index.ts](extensions/index.ts), [src/account.ts](src/account.ts), [src/auth-state.ts](src/auth-state.ts), [tests/auth-hint.test.ts](tests/auth-hint.test.ts), [tests/helpers/gate-session.ts](tests/helpers/gate-session.ts).
+
+### Changed
+
+- Internal relative imports use explicit `.ts` specifiers instead of `.js` (issue #82, thanks @ThatAmuzak). Published packages ship raw TypeScript, and under pi's jiti loader every relative `.js` specifier triggered ~114 `fs.statSync` probes (ENOENT) before falling back to `.ts`; measured in the workspace with the converted libraries loaded, the bridge entry drops from 28,087 to 363 `statSync` calls. The two library packages publish first so installed copies carry the same specifiers. Root `tsconfig.json` enables `allowImportingTsExtensions`, and a guard test fails on any relative `.js` or extensionless specifier in the bridge, `pi-tui-dialogs` and `pi-ask-shared` source, test and script files. [tests/no-js-specifiers.test.ts](tests/no-js-specifiers.test.ts).
+- Dedicated approval gate with `approvals.mode: "allow"` no longer toasts `Antigravity warning: approval-dedicated-allow` on every session start: the event now logs at info level (`AGY_DEBUG=1`), and `/agy doctor` shows the active `approvals.mode` value with a NOT-gated note when it is `allow` (issue #80, thanks @Chaldron; [extensions/index.ts](extensions/index.ts), [tests/gate-startup.test.ts](tests/gate-startup.test.ts)).
+
+## [1.24.1] - 2026-12-23
+
+### Changed
+
+- ACP `run_command` calls render as a pi-style shell card (command header, five-line output tail with expand hint, exit-code note on failure, success or error background, and `Took` duration) instead of a one-line label. ACP failures now read `content[]` or object `rawOutput` instead of showing `tool failed`, failed calls carry their command and duration, and persisted shell output keeps the tail with an honest omitted-line count ([extensions/index.ts](extensions/index.ts), [src/shell-display.ts](src/shell-display.ts), [src/acp/events.ts](src/acp/events.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/provider.ts](src/provider.ts), [tests/native-shell-card.test.ts](tests/native-shell-card.test.ts), [tests/shell-display.test.ts](tests/shell-display.test.ts), [tests/acp-events.test.ts](tests/acp-events.test.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/provider-streaming.test.ts](tests/provider-streaming.test.ts)).
+
+### Fixed
+
+- Compaction, ephemeral-summary, and `agent_end` preempts now unwind parked ACP turns in-place via `session/cancel` (`AcpDriver.preempt()`) instead of killing and respawning `agy acp` with `close("recycle")`, keeping the live ACP process, held session, and Gemini prompt cache warm (falling back to `close("recycle")` if `session/cancel` throws or times out) (issue #78, thanks @LuciMars; [src/driver-types.ts](src/driver-types.ts), [src/acp/driver.ts](src/acp/driver.ts), [src/compaction-preempt.ts](src/compaction-preempt.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts), [tests/compaction-preempt.test.ts](tests/compaction-preempt.test.ts)).
+- Stale `AcpConnection.start()` settlement and delayed child exits after recycle, abort, or shutdown during `initialize` no longer clobber a queued replacement connection's state or delete its shared deterministic `--gemini-dir` staged home ([src/acp/connection.ts](src/acp/connection.ts), [src/acp/driver.ts](src/acp/driver.ts), [tests/acp-driver.test.ts](tests/acp-driver.test.ts)).
 
 ## [1.24.0] - 2026-12-22
 

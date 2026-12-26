@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "vitest";
 import assert from "node:assert/strict";
-import { startSession } from "./helpers/gate-session.js";
-import { bridgeMcpConfigDir } from "../src/mcp-server.js";
+import { startSession } from "./helpers/gate-session.ts";
+import { bridgeMcpConfigDir } from "../src/mcp-server.ts";
 
 const gateOn = { engine: "stream-json", askTool: true, approvals: { gateMode: "shadow", mode: "allow" } };
 const gateOff = { engine: "stream-json", askTool: true, bridgeTools: "none", approvals: { gateMode: "off" } };
@@ -57,6 +57,56 @@ test("ask gate: a staged gate rides the consult spawn", { timeout: 30000 }, asyn
 		if (prevBin === undefined) delete process.env.AGY_BIN;
 		else process.env.AGY_BIN = prevBin;
 		fs.rmSync(out, { recursive: true, force: true });
+	}
+});
+
+test("ask gate: gateTools all refuses the consult instead of degrading", { timeout: 30000 }, async () => {
+	const session = await startSession(
+		{ engine: "stream-json", askTool: true, approvals: { gateMode: "shadow", mode: "allow", gateTools: "all" } },
+		{},
+	);
+	try {
+		const ask = session.tools.get("AskAntigravity");
+		assert.ok(ask, "askTool on must register AskAntigravity");
+		const result = await ask.execute("t1", { prompt: "gate probe" }, undefined, undefined, {
+			cwd: session.cwd,
+			model: undefined,
+		} as never);
+		const text = result.content
+			.map((c: { type: string; text?: string }) => (c.type === "text" ? c.text : ""))
+			.join("\n");
+		assert.ok(text.includes("approvals.gateTools"), `gateTools all must refuse the consult, got: ${text.slice(0, 200)}`);
+	} finally {
+		await session.shutdown();
+	}
+});
+
+test("ask gate: gateTools all is latched at session start; a mid-session config change does not unrefuse", { timeout: 30000 }, async () => {
+	const session = await startSession(
+		{ engine: "stream-json", askTool: true, approvals: { gateMode: "shadow", mode: "allow", gateTools: "all" } },
+		{},
+	);
+	try {
+		// Simulate a settings-picker save mid-session: hooks are still staged
+		// with the catch-all matcher, so the consult guard must stay on the
+		// latched "all", not flip to live config.
+		const configFile = path.join(process.env.PI_CODING_AGENT_DIR ?? "", "antigravity-bridge", "config.json");
+		fs.writeFileSync(
+			configFile,
+			JSON.stringify({ engine: "stream-json", askTool: true, approvals: { gateMode: "shadow", mode: "allow", gateTools: "changes" } }),
+		);
+		const ask = session.tools.get("AskAntigravity");
+		assert.ok(ask, "askTool on must register AskAntigravity");
+		const result = await ask.execute("t1", { prompt: "gate probe" }, undefined, undefined, {
+			cwd: session.cwd,
+			model: undefined,
+		} as never);
+		const text = result.content
+			.map((c: { type: string; text?: string }) => (c.type === "text" ? c.text : ""))
+			.join("\n");
+		assert.ok(text.includes("approvals.gateTools"), `latched gateTools all must still refuse, got: ${text.slice(0, 200)}`);
+	} finally {
+		await session.shutdown();
 	}
 });
 

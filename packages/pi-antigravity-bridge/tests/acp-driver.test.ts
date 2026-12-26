@@ -8,15 +8,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AcpDriver } from "../src/acp/driver.js";
-import { OutboundFrameBudgetError } from "../src/acp/frame-pack.js";
-import type { AcpPermissionHandler } from "../src/acp/connection.js";
-import type { AcpElicitationHandler } from "../src/acp/elicitation.js";
+import { AcpDriver } from "../src/acp/driver.ts";
+import { OutboundFrameBudgetError } from "../src/acp/frame-pack.ts";
+import type { AcpPermissionHandler } from "../src/acp/connection.ts";
+import type { AcpElicitationHandler } from "../src/acp/elicitation.ts";
 import {
 	effectiveIdleTimeoutMs,
 	notificationStretchUntilMs,
 	type DriverActivity,
-} from "../src/driver-types.js";
+} from "../src/driver-types.ts";
 
 const FAKE_SERVER = fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url));
 const SESSION_ID = "fake-session-0001";
@@ -868,6 +868,7 @@ describe("acp/driver timers", () => {
 		assert.ok(done && done.type === "tool_done");
 		assert.equal(done.name, "create_file");
 		assert.deepEqual(done.diff, { path: "/w/probe.txt", newText: "hello\n" });
+		assert.equal(typeof done.durationSeconds, "number");
 	});
 
 	test("park pauses the overall deadline; kickIdle resumes it (remaining budget)", async () => {
@@ -1305,6 +1306,23 @@ describe("acp/driver silent tool failure (issue #18 F4)", () => {
 		assert.equal(outcome.aborted, false);
 		assert.match(outcome.response, /boom: exit 1/, "the caller must learn why the turn produced nothing");
 		assert.equal(textOf(run.activities), "", "no model text was streamed");
+		const error = run.activities.find((a) => a.type === "tool_error");
+		assert.ok(error && error.type === "tool_error");
+		assert.equal(error.args?.CommandLine, "boom-cmd");
+		assert.equal(typeof error.durationSeconds, "number");
+	});
+
+	test("failed tool adopts the sole pending entry when the update id changes", async () => {
+		const run = await tracked("tool-fail-rekey", { prompt: "run it" });
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		const error = run.activities.find((a) => a.type === "tool_error");
+		assert.ok(error && error.type === "tool_error");
+		assert.equal(error.name, "run_command");
+		assert.equal(error.args?.CommandLine, "boom-cmd");
+		assert.equal(error.exitCode, 1);
+		assert.match(error.message, /boom/);
+		assert.equal(typeof error.durationSeconds, "number");
 	});
 
 	test("model output after a failed tool suppresses the synthesized note", async () => {
@@ -2197,5 +2215,292 @@ describe("acp/driver session import serialization", () => {
 		const listIndex = requests.findIndex((r) => r.method === "session/list");
 		assert.ok(promptIndex >= 0 && listIndex > promptIndex);
 		assert.equal((await run.handle.outcome).status, "OK");
+	}, 15_000);
+});
+
+describe("acp/driver preempt", () => {
+	function makePreemptFixture(scenario: string, extraEnv: Record<string, string> = {}) {
+		const dir = tmpDir();
+		const logPath = path.join(dir, "log.jsonl");
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [FAKE_SERVER],
+			extraEnv: { ACP_FAKE_SCENARIO: scenario, ACP_FAKE_LOG: logPath, ...extraEnv },
+			log: () => {},
+		});
+		cleanups.push(() => {
+			void driver.close("shutdown");
+			fs.rmSync(dir, { recursive: true, force: true });
+		});
+		const runTurn = (prompt: string, conversationId?: string) =>
+			driver.run({
+				cwd: dir,
+				model: "gemini-3.8-flash",
+				effort: "low",
+				mode: "accept-edits",
+				skipPermissions: true,
+				conversationId,
+				prompt,
+			});
+		const waitForPrompts = async (count: number) => {
+			for (let i = 0; i < 100; i++) {
+				if (sentRequests(logPath).filter((r) => r.method === "session/prompt").length >= count) return;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			throw new Error(`timed out waiting for ${count} session/prompt request(s)`);
+		};
+		return { driver, logPath, runTurn, waitForPrompts };
+	}
+
+	test("cancels an active turn in-place via session/cancel and reuses the live session on the next turn", async () => {
+		const { driver, logPath, runTurn, waitForPrompts } = makePreemptFixture("cancel");
+
+		const handle = await runTurn("count");
+		await waitForPrompts(1);
+		const pidBefore = driver.snapshot().pid;
+		assert.ok(pidBefore, "server should be running before preempt");
+
+		await driver.preempt("compaction", { cancelTimeoutMs: 2_500 });
+		const outcome = await handle.outcome;
+		assert.equal(outcome.aborted, true);
+		assert.equal(driver.state, "ready");
+		assert.equal(driver.snapshot().pid, pidBefore);
+		assert.equal(driver.snapshot().acp?.kills, 0);
+		assert.equal(driver.snapshot().acp?.reconnects, 0);
+		assert.equal(driver.snapshot().acp?.sessionsLoaded, 0);
+
+		const followUp = await runTurn("summarize", outcome.conversationId);
+		await waitForPrompts(2);
+		await driver.preempt("compaction", { cancelTimeoutMs: 2_500 });
+		await followUp.outcome;
+
+		const requests = sentRequests(logPath);
+		const cancels = requests.filter((r) => r.method === "session/cancel");
+		const loads = requests.filter((r) => r.method === "session/load");
+		const created = requests.filter((r) => r.method === "session/new");
+		assert.equal(cancels.length, 2, "driver should have sent session/cancel for both preempts");
+		assert.equal(loads.length, 0, "follow-up should reuse the live held session without session/load");
+		assert.equal(created.length, 1, "follow-up must reuse the existing session rather than calling session/new again");
+		assert.equal(driver.snapshot().stats.spawns, 1);
+		assert.equal(driver.snapshot().acp?.kills, 0);
+	}, 15_000);
+
+	test("falls back to recycle when session/cancel times out without settling", async () => {
+		const { driver, logPath, runTurn, waitForPrompts } = makePreemptFixture("slow", {
+			ACP_FAKE_CANCEL_UNSUPPORTED: "1",
+		});
+
+		const handle = await runTurn("hang forever");
+		await waitForPrompts(1);
+
+		await driver.preempt("compaction", { cancelTimeoutMs: 150 });
+		const outcome = await handle.outcome;
+		assert.equal(outcome.status, "ERROR");
+		assert.match(outcome.error ?? "", /recycled mid-turn \(compaction\)/);
+		assert.equal(driver.state, "dead");
+		const cancels = sentRequests(logPath).filter((r) => r.method === "session/cancel");
+		assert.equal(cancels.length, 1, "driver should attempt session/cancel before recycling");
+	}, 15_000);
+
+	test("no-ops without killing an idle connection when no turn is active", async () => {
+		const run = await tracked("happy", { prompt: "hi" });
+		await run.handle.outcome;
+		const pidBefore = run.driver.snapshot().pid;
+		assert.equal(run.driver.state, "ready");
+
+		await run.driver.preempt("compaction");
+		assert.equal(run.driver.state, "ready");
+		assert.equal(run.driver.snapshot().pid, pidBefore);
+		assert.equal(run.driver.snapshot().acp?.kills, 0);
+	}, 15_000);
+
+	test("falls back to recycle when prompt rejects after session/cancel", async () => {
+		const { driver, logPath, runTurn, waitForPrompts } = makePreemptFixture("cancel-error");
+
+		const handle = await runTurn("fail on cancel");
+		await waitForPrompts(1);
+
+		await driver.preempt("compaction", { cancelTimeoutMs: 2_500 });
+		await handle.outcome;
+		assert.equal(driver.state, "dead", "errored cancel must recycle the connection");
+		const cancels = sentRequests(logPath).filter((r) => r.method === "session/cancel");
+		assert.equal(cancels.length, 1);
+	}, 15_000);
+
+	function makeHangingInitFixture(extraEnv: Record<string, string> = {}) {
+		const dir = tmpDir();
+		const logPath = path.join(dir, "acp.log");
+		const hangMarker = path.join(dir, "init-hung-once");
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [FAKE_SERVER],
+			isolateHome: true,
+			extraEnv: {
+				ACP_FAKE_SCENARIO: "happy",
+				ACP_FAKE_LOG: logPath,
+				ACP_FAKE_LOG_ARGV: "1",
+				ACP_FAKE_INIT_HANG_ONCE_FILE: hangMarker,
+				...extraEnv,
+			},
+			log: () => {},
+		});
+		const runTurn = (prompt: string, signal?: AbortSignal) =>
+			driver.run({
+				cwd: dir,
+				model: "gemini-3.8-flash",
+				effort: "low",
+				mode: "accept-edits",
+				skipPermissions: true,
+				prompt,
+				signal,
+				timeoutMin: 5,
+				inactivityMin: 5,
+			});
+		const waitForHang = async () => {
+			const deadline = Date.now() + 5_000;
+			while (!fs.existsSync(hangMarker) && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			assert.equal(fs.existsSync(hangMarker), true, "initial connection must reach initialize");
+		};
+		const readGeminiDirs = () =>
+			fs
+				.readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((l) => JSON.parse(l) as { _argv?: string[] })
+				.filter((e) => Array.isArray(e._argv))
+				.map((e) => {
+					const idx = e._argv!.indexOf("--gemini-dir");
+					return idx >= 0 ? e._argv![idx + 1] : undefined;
+				})
+				.filter((d): d is string => Boolean(d));
+		const cleanup = async () => {
+			await driver.close("shutdown").catch(() => {});
+			driver.releaseHome();
+			fs.rmSync(dir, { recursive: true, force: true });
+		};
+		return { driver, runTurn, waitForHang, readGeminiDirs, cleanup };
+	}
+
+	test("pre-prompt preempt during initialize does not clobber queued replacement connection or shared stagedHome", async () => {
+		const fixture = makeHangingInitFixture({ ACP_FAKE_SLOW_DEATH_MS: "250" });
+		try {
+			const stuckHandle = await fixture.runTurn("turn-1-stuck-in-init");
+			const queuedTurnPromise = fixture.runTurn("turn-2-queued");
+
+			await fixture.waitForHang();
+
+			// Preempt Turn 1 pre-prompt: falls back to close("recycle"), unblocking Turn 2.
+			await fixture.driver.preempt("compaction");
+			const stuckOutcome = await stuckHandle.outcome;
+			assert.equal(stuckOutcome.status, "ERROR");
+
+			const replacementHandle = await queuedTurnPromise;
+			const replacementOutcome = await replacementHandle.outcome;
+			assert.equal(replacementOutcome.status, "OK");
+
+			// Wait past connA's slow SIGTERM exit so any stale exit/catch handlers have run.
+			await new Promise((r) => setTimeout(r, 400));
+
+			assert.equal(fixture.driver.state, "ready", "stale connA startup rejection must not clobber connB state");
+			const replacementPid = fixture.driver.snapshot().pid;
+			assert.ok(replacementPid !== undefined, "replacement connB pid must remain tracked");
+
+			const geminiDirs = fixture.readGeminiDirs();
+			assert.equal(geminiDirs.length, 2);
+			assert.equal(geminiDirs[0], geminiDirs[1]);
+			assert.equal(fs.existsSync(geminiDirs[1]!), true, "shared stagedHome must survive connA exit");
+
+			// Turn 3 must reuse live connB without cold-respawning.
+			const reuseHandle = await fixture.runTurn("turn-3-reuses-connB");
+			const reuseOutcome = await reuseHandle.outcome;
+			assert.equal(reuseOutcome.status, "OK");
+			assert.equal(fixture.driver.snapshot().pid, replacementPid);
+			assert.equal(fixture.driver.snapshot().stats.spawns, 2);
+		} finally {
+			await fixture.cleanup();
+		}
+	}, 15_000);
+
+	test("signal abort during initialize does not delete queued replacement stagedHome on delayed exit", async () => {
+		const fixture = makeHangingInitFixture({ ACP_FAKE_SLOW_DEATH_MS: "250" });
+		const abortCtl = new AbortController();
+		try {
+			const abortedHandle = await fixture.runTurn("turn-1-aborted-in-init", abortCtl.signal);
+			const queuedTurnPromise = fixture.runTurn("turn-2-queued");
+
+			await fixture.waitForHang();
+			abortCtl.abort();
+
+			const abortedOutcome = await abortedHandle.outcome;
+			assert.equal(abortedOutcome.aborted, true);
+
+			const replacementHandle = await queuedTurnPromise;
+			const replacementOutcome = await replacementHandle.outcome;
+			assert.equal(replacementOutcome.status, "OK");
+
+			await new Promise((r) => setTimeout(r, 400));
+
+			assert.equal(fixture.driver.state, "ready");
+			assert.ok(fixture.driver.snapshot().pid !== undefined);
+			const geminiDirs = fixture.readGeminiDirs();
+			assert.equal(geminiDirs.length, 2);
+			assert.equal(geminiDirs[0], geminiDirs[1]);
+			assert.equal(fs.existsSync(geminiDirs[1]!), true, "aborted connA delayed exit must not delete connB stagedHome");
+		} finally {
+			await fixture.cleanup();
+		}
+	}, 15_000);
+
+	test("shutdown during initialize with a queued replacement preserves the replacement stagedHome", async () => {
+		const fixture = makeHangingInitFixture({ ACP_FAKE_SLOW_DEATH_MS: "250" });
+		try {
+			const shutdownHandle = await fixture.runTurn("turn-1-shutdown-in-init");
+			const queuedTurnPromise = fixture.runTurn("turn-2-queued");
+
+			await fixture.waitForHang();
+			await fixture.driver.close("shutdown");
+			const shutdownOutcome = await shutdownHandle.outcome;
+			assert.equal(shutdownOutcome.status, "ERROR");
+
+			const replacementHandle = await queuedTurnPromise;
+			const replacementOutcome = await replacementHandle.outcome;
+			assert.equal(replacementOutcome.status, "OK");
+
+			await new Promise((r) => setTimeout(r, 400));
+
+			assert.equal(fixture.driver.state, "ready");
+			assert.ok(fixture.driver.snapshot().pid !== undefined);
+			const geminiDirs = fixture.readGeminiDirs();
+			assert.equal(geminiDirs.length, 2);
+			assert.equal(geminiDirs[0], geminiDirs[1]);
+			assert.equal(fs.existsSync(geminiDirs[1]!), true, "shutdown connA delayed exit must not delete queued connB stagedHome");
+		} finally {
+			await fixture.cleanup();
+		}
+	}, 15_000);
+
+	test("shutdown during initialize still cleans up the stagedHome on exit when no replacement is queued", async () => {
+		const fixture = makeHangingInitFixture();
+		try {
+			const shutdownHandle = await fixture.runTurn("shutdown-during-init");
+			await fixture.waitForHang();
+
+			const [stagedDir] = fixture.readGeminiDirs();
+			assert.ok(stagedDir && fs.existsSync(stagedDir), "stagedHome must exist during initialize");
+
+			await fixture.driver.close("shutdown");
+			await shutdownHandle.outcome;
+
+			const cleanDeadline = Date.now() + 3_000;
+			while (fs.existsSync(stagedDir) && Date.now() < cleanDeadline) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.equal(fs.existsSync(stagedDir), false, "shutdown during initialize must clean up stagedHome");
+		} finally {
+			await fixture.cleanup();
+		}
 	}, 15_000);
 });

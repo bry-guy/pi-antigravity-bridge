@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configWarningsMessage, loadConfig, migrateStaleDigestDefault, saveConfig } from "../src/config.js";
+import { configWarningsMessage, loadConfig, migrateStaleDigestDefault, saveConfig } from "../src/config.ts";
 
 function tmpConfig(): string {
 	return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-cfg-")), "config.json");
@@ -279,6 +279,7 @@ test("config: non-string enum values fall back instead of throwing (issue #23 re
 			assert.equal(c.bridgeTools, "all");
 			assert.equal(c.approvals.gateMode, "auto");
 			assert.equal(c.approvals.mode, "ask");
+			assert.equal(c.approvals.gateTools, "changes");
 			assert.equal(c.agent, undefined);
 			assert.equal(c.engine, "acp");
 		});

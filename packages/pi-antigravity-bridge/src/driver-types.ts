@@ -103,13 +103,14 @@ export type DriverActivity =
 			/** ACP only: the protocol toolCallId; pairs done/error with their start. */
 			toolCallId?: string;
 			output?: string;
+			exitCode?: number;
 			durationSeconds?: number;
 			/** ACP only: the server's native edit diff from `tool_call`
 			 *  content[] ({type:"diff", path, oldText?, newText}). Stream-json never
 			 *  sets it; the provider renders it without any git subprocess. */
 			diff?: { path: string; oldText?: string; newText: string };
 	  }
-	| { type: "tool_error"; stepId?: number; name: string; message: string; mcpServer?: string; toolCallId?: string }
+	| { type: "tool_error"; stepId?: number; name: string; args?: Record<string, unknown>; message: string; exitCode?: number; mcpServer?: string; toolCallId?: string; durationSeconds?: number }
 	| { type: "usage"; usage: AgyUsage }
 	/** Synthetic: injected by the provider when the MCP bridge receives a call
 	 *  (G9). Parks the turn: output is expected to stall while pi executes the
@@ -204,6 +205,11 @@ export interface TurnDriver {
 	kickIdle(): void;
 	set onTurnEnd(fn: ((outcome: TurnOutcome) => void) | undefined);
 	snapshot(): DriverSnapshot;
+	/** Optional in-place preemption of the active turn without recycling the
+	 *  underlying server process (ACP `session/cancel` with teardown fallback).
+	 *  Drivers without protocol cancellation omit this; callers fall back to
+	 *  `close("recycle", cause)`. */
+	preempt?(cause: string, opts?: { cancelTimeoutMs?: number }): Promise<void>;
 	close(reason: "recycle" | "shutdown", cause?: string): Promise<void>;
 }
 

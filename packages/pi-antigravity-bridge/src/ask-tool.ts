@@ -42,16 +42,16 @@ import {
 	type ModelEntry,
 	type Mode,
 } from "@estebanforge/pi-ask-shared";
-import { extensionsDataDir, loadConfig, type AgyMode, type ThinkingTier } from "./config.js";
-import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.js";
-import { gateHooksStaged } from "./approval-hook.js";
-import { bridgeMcpConfigDir } from "./mcp-server.js";
-import { redactText } from "./redact.js";
-import { acquireBridgeSuppression } from "./mcp-registration.js";
-import { agySpawnDetached } from "./agy-spawn.js";
-import { withLoopbackNoProxy } from "./proxy-env.js";
-import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.js";
-import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.js";
+import { extensionsDataDir, loadConfig, type AgyMode, type ThinkingTier } from "./config.ts";
+import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.ts";
+import { gateHooksStaged } from "./approval-hook.ts";
+import { bridgeMcpConfigDir } from "./mcp-server.ts";
+import { redactText } from "./redact.ts";
+import { acquireBridgeSuppression } from "./mcp-registration.ts";
+import { agySpawnDetached } from "./agy-spawn.ts";
+import { withLoopbackNoProxy } from "./proxy-env.ts";
+import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.ts";
+import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.ts";
 
 // --- Constants -------------------------------------------------------------
 
@@ -434,6 +434,8 @@ export async function registerAskAntigravityTool(
 	 *  verbose tier; info/warn/error always land. */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void,
 	getGateUnavailable?: () => string | undefined,
+	/** Tool coverage latched at gate staging; defaults to live config. */
+	getGateTools?: () => "changes" | "all",
 ): Promise<void> {
 	// Orphan sweep for the plan-mode reviewer agents (SIGKILL can skip the
 	// run's finally): same pid-marker doctrine as the web delegates.
@@ -831,6 +833,20 @@ export async function registerAskAntigravityTool(
 						{
 							type: "text",
 							text: `Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. ${detail}`,
+						},
+					],
+					details: emptyDetails(),
+				};
+			}
+			// gateTools "all" parks every native call, including reads; a consult
+			// without a streaming antigravity turn has no approval surface, so it
+			// would fail on its first tool. Refuse instead of degrading.
+			if (gateWanted && (getGateTools?.() ?? config.approvals.gateTools) === "all") {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: approvals.gateTools is \"all\", so a delegated run's every native tool call must reach a pi-side approval, which AskAntigravity cannot provide. Set approvals.gateTools to \"changes\" (or /agy settings: Check every tool call off) or run the work in an antigravity turn.",
 						},
 					],
 					details: emptyDetails(),
