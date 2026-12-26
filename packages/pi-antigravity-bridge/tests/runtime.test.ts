@@ -121,7 +121,7 @@ async function mcpPostApproval(port: number, token: string, conversationId?: str
 		},
 		body: JSON.stringify({
 			toolCall: { name: "run_command", args: { CommandLine: "echo hi" } },
-			...(conversationId !== undefined ? { conversationId } : {}),
+			...(conversationId === undefined ? {} : { conversationId }),
 		}),
 	});
 	return { status: res.status, body: (await res.json()) as Record<string, unknown> };
@@ -258,7 +258,7 @@ test("bridgeRealm survives module reload with live member, prefers newest duplic
 	withTmpAgentDir();
 	const realm1 = bridgeRealm();
 	let logCallsAfterLeave = 0;
-	let active = false;
+	const active = false;
 	const seenApprovals: string[] = [];
 
 	const sOld = realm1.join({
@@ -488,4 +488,20 @@ test("bridgeRealm routes sessionless caller-scoped calls across multiple session
 		await s2.leave();
 		await s1.leave();
 	}
+});
+
+test("bridgeRealm upgrades a legacy pre-reload realm missing approvalGateTools methods", () => {
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+	const legacy: Record<PropertyKey, unknown> = {
+		[realmBrand]: true,
+		dispose: async () => {},
+	};
+	Reflect.set(globalThis, realmKey, legacy);
+
+	const realm = bridgeRealm();
+	assert.equal(realm, legacy);
+	assert.equal(realm.approvalGateTools(), "changes");
+	realm.setApprovalGateTools("all");
+	assert.equal(realm.approvalGateTools(), "all");
 });

@@ -422,10 +422,26 @@ function isRealm(value: unknown): value is Realm {
 	return typeof value === "object" && value !== null && Reflect.get(value, REALM_BRAND) === true;
 }
 
+function upgradeLegacyRealm(realm: Realm): BridgeRealm {
+	const candidate = realm as unknown as Record<string, unknown>;
+	if (typeof candidate.setApprovalGateTools !== "function" || typeof candidate.approvalGateTools !== "function") {
+		let gateTools: "changes" | "all" = "changes";
+		if (typeof candidate.setApprovalGateTools !== "function") {
+			candidate.setApprovalGateTools = (next: "changes" | "all") => {
+				gateTools = next;
+			};
+		}
+		if (typeof candidate.approvalGateTools !== "function") {
+			candidate.approvalGateTools = () => gateTools;
+		}
+	}
+	return realm;
+}
+
 /** This realm's bridge runtime, created on first use. */
 export function bridgeRealm(): BridgeRealm {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
-	if (isRealm(existing)) return existing;
+	if (isRealm(existing)) return upgradeLegacyRealm(existing);
 	const realm = new Realm();
 	Reflect.set(globalThis, REALM_KEY, realm);
 	return realm;
