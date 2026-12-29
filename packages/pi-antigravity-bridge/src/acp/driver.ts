@@ -91,6 +91,11 @@ export interface AcpDriverOptions {
 	/** Advanced: transparently retry session/new once on timeout while the
 	 *  connection is still alive. Default false. */
 	sessionRetryOnTimeout?: boolean | (() => boolean);
+	/** Fail the turn with status "ERROR" instead of synthesizing an OK text
+	 *  report when a native tool fails and the model emits no text (issue #18
+	 *  F4). Used by the isolated worker lane so callers (e.g. advisor) and
+	 *  model-tier failover see a real error instead of a fake review. */
+	failOnSilentToolError?: boolean;
 	log?: (msg: string, data?: unknown) => void;
 }
 
@@ -1084,7 +1089,13 @@ export class AcpDriver implements TurnDriver {
 			// line and cap - this text lands in the transcript and later in the
 			// model's context digest.
 			const detail = redactText(turn.lastToolError.message).replace(/\s+/g, " ").trim().slice(0, 300);
-			outcome.response = `[bridge] The turn ended without model output. A native tool failed earlier in this turn: ${turn.lastToolError.name}${detail ? ` (${detail})` : ""}.`;
+			const msg = `[bridge] The turn ended without model output. A native tool failed earlier in this turn: ${turn.lastToolError.name}${detail ? ` (${detail})` : ""}.`;
+			if (this.#opts.failOnSilentToolError) {
+				outcome.status = "ERROR";
+				outcome.error = msg;
+			} else {
+				outcome.response = msg;
+			}
 		}
 		// Gate B stopgap: synthesize usage on clean turns while the server sends
 		// none. Runs BEFORE close so the usage activity drains through the

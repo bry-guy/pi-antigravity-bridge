@@ -24,6 +24,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
 	CALLER_SCOPED_TOOL_NOTE,
+	NO_TOOLS_WORKER_NOTE,
 	TOOL_PRIORITY_NOTE,
 	ToolRoundTrips,
 	createStreamSimple,
@@ -596,6 +597,8 @@ describe("Observational Memory short-circuit guard", () => {
 		assert.equal(ok.stopReason, "stop");
 		assert.equal(requests.length, 1);
 		assert.ok(requests[0].contextBlock?.text.includes(early), "advisor must see the start of the transcript");
+		assert.ok(requests[0].prompt.includes(NO_TOOLS_WORKER_NOTE), "zero-tool worker calls must get NO_TOOLS_WORKER_NOTE");
+		assert.ok(!requests[0].prompt.includes(CALLER_SCOPED_TOOL_NOTE));
 
 		const refused = await createStreamSimple(main)(model, context, options).result();
 		assert.equal(refused.stopReason, "error");

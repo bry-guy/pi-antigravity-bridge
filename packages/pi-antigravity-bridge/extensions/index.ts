@@ -1043,6 +1043,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// the declared caller-scoped MCP tools on our isolated pi-bridge route.
 		permissionPolicy: () => "deny",
 		gateActive: () => true,
+		failOnSilentToolError: true,
 		onPermissionRequest: async (req) => {
 			if (!isAllowedCallerScopedPermission(req.toolCall, activeWorkerTools)) return undefined;
 			const allowOpt = req.options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));

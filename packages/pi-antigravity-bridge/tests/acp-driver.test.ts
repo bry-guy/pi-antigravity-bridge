@@ -48,6 +48,7 @@ async function runDriver(
 		usageEstimate?: "estimate" | "direct" | "off";
 		permissionPolicy?: () => "auto" | "deny";
 		gateActive?: () => boolean;
+		failOnSilentToolError?: boolean;
 		onPermissionRequest?: AcpPermissionHandler;
 		onElicitationRequest?: AcpElicitationHandler;
 		elicitationEnabled?: () => boolean;
@@ -73,6 +74,7 @@ async function runDriver(
 		usageEstimate: opts.usageEstimate,
 		permissionPolicy: opts.permissionPolicy,
 		gateActive: opts.gateActive,
+		failOnSilentToolError: opts.failOnSilentToolError,
 		onPermissionRequest: opts.onPermissionRequest,
 		permissionParkMs: opts.permissionParkMs,
 		onElicitationRequest: opts.onElicitationRequest,
@@ -1310,6 +1312,16 @@ describe("acp/driver silent tool failure (issue #18 F4)", () => {
 		assert.ok(error && error.type === "tool_error");
 		assert.equal(error.args?.CommandLine, "boom-cmd");
 		assert.equal(typeof error.durationSeconds, "number");
+	});
+
+	test("failOnSilentToolError turns a silent native tool failure into ERROR instead of fake OK", async () => {
+		const run = await tracked("silent-tool-fail", { prompt: "run it", failOnSilentToolError: true });
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "ERROR");
+		assert.equal(outcome.aborted, false);
+		assert.equal(outcome.response, "");
+		assert.match(outcome.error ?? "", /A native tool failed earlier in this turn/);
+		assert.match(outcome.error ?? "", /boom: exit 1/);
 	});
 
 	test("failed tool adopts the sole pending entry when the update id changes", async () => {

@@ -438,6 +438,12 @@ export function acpToolNote(activeNames: readonly string[]): string {
 export const CALLER_SCOPED_TOOL_NOTE =
 	"[Tool note: this is an isolated background worker call. Only call the caller-scoped MCP tools listed in your tool list. Do not invoke any native file, shell, web, or subagent tools.]";
 
+/** Note used for isolated text-only worker turns (e.g. advisor, summaries)
+ *  that declare zero tools: forbids every tool call explicitly so agy's
+ *  native tool schema does not tempt the model into a denied call. */
+export const NO_TOOLS_WORKER_NOTE =
+	"[Tool note: this is an isolated text-only call with NO tools available. Do not invoke any tool (no file, shell, web, MCP, or subagent tools — every tool call will be denied). Reply directly in plain text using only the provided conversation and context.]";
+
 export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
@@ -451,6 +457,7 @@ export function buildFullPrompt(
 		userAppend?: string;
 		elicitation?: boolean;
 		callerScopedOnly?: boolean;
+		noTools?: boolean;
 	},
 ): string {
 	const parts: string[] = [];
@@ -482,8 +489,9 @@ function toolNotes(options?: {
 	lean?: boolean;
 	elicitation?: boolean;
 	callerScopedOnly?: boolean;
+	noTools?: boolean;
 }): string {
-	if (options?.callerScopedOnly) return CALLER_SCOPED_TOOL_NOTE;
+	if (options?.callerScopedOnly) return options.noTools ? NO_TOOLS_WORKER_NOTE : CALLER_SCOPED_TOOL_NOTE;
 	if (options?.lean) return "";
 	const parts = [TOOL_PRIORITY_NOTE];
 	if (options?.elicitation) parts.push(ELICITATION_NOTE);
@@ -3032,7 +3040,7 @@ async function runTurnDriver(
 				? buildFreshDigestSwap(runImages)
 				: undefined;
 		const promptNoteOpts = deps.callerScopedWorker
-			? { callerScopedOnly: true }
+			? { callerScopedOnly: true, noTools: getCurrentTools(context.messages).length === 0 }
 			: {
 					codemodeOnly: codemodeNote,
 					codemodeMixed: codemodeMixedNote,
